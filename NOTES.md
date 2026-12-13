@@ -390,7 +390,13 @@ User report: the game froze when the PC went to sleep. Three things broke, all f
   PAL: the same code 0x30 further on (xbe_va). Checked: 8 MB on NTSC-U and PAL, first mission loads and draws the
   pistol from the moved buffer, no "out of contiguous memory". Later, bigger levels at 8 MB not checked.
 
-## Menu keyboard and mouse (2026-11-08, not committed yet)
+## Menu keyboard and mouse (2026-11-08; branch pc-mods)
+
+**Since the 0.4.0 merge (2026-12-13)** upstream's menu mouse (input/menu_mouse.cpp, #41) replaces the pc-mods one
+described below (fe/menu_mouse.cpp is gone; its findings still hold). Kept from pc-mods: the menu keys (WASD, Space,
+Esc), typing on the name-entry page (now fe/name_typing.cpp: the page's Update, after upstream's ring report, is
+kept in pcTypeUpdate0 and called by a new Update that then takes the key; the page's own functions are called on
+MyMenu / the page timeline), key prompts, the effect probe.
 
 - **Keys** (`input/bindings.cpp` kMenuKeys, fixed, not rebindable): menus take arrows / WASD (held keys repeat),
   wheel notches as up / down, Enter / Space = select, Backspace / Esc = back (FEInputId 1-6). Esc no longer frees the
@@ -407,7 +413,7 @@ User report: the game froze when the PC went to sleep. Three things broke, all f
   `mFocusButton.ProcessInput()` is the button's own. Each movie's main timeline header holds the stage size 640x480
   (+0x1C / +0x20); the picture shows that stage stretched in 4:3 and widescreen. The game's scripts never use typeof
   or ToInteger; they do use Less2, Greater, Subtract, Add2.
-- **Menu mouse** (`fe/menu_mouse.cpp`, `menu_mouse = 1` in black.ini, `--no-menu-mouse`): built into every page of the
+- **Menu mouse, pc-mods version (removed in the 0.4.0 merge)** (`fe/menu_mouse.cpp`, `menu_mouse = 1`, `--no-menu-mouse`): built into every page of the
   three containers that mentions BkMenuList (`pages.cpp` add_menu_mouse, after the PC SETTINGS edits). A DoAction
   appended to frame 0 (after the class definitions and the page script) wraps `BkMenuList.prototype.ProcessInput`
   once, on the class's own page (guard: `prototype.pcMouse`), and adds the methods pcHit / pcWalk. The wrapper
@@ -440,7 +446,7 @@ User report: the game froze when the PC went to sleep. Three things broke, all f
 - To check: whether Apt's hitTest / getBounds answer (the log's "[menu mouse]" lines), the hit boxes on each page,
   pages with their own grids (virtualkeyboard, map, unlockweapons, feaudio have no BkMenuList: keys and pad only).
 
-## Key prompts in the game's text (2026-11-08, not committed yet)
+## Key prompts in the game's text (2026-11-08; branch pc-mods)
 
 - The fonts (language\fonts\Big.bin / Small.bin) draw pad icons for some characters in MainXX.bin. **U+F000 + n is
   "the button bound to action n"** (n = the binding-table index of the actions list above): F009 fire, F00B reload,
@@ -457,7 +463,7 @@ User report: the game froze when the PC went to sleep. Three things broke, all f
   19 strings change in MainUS with the default keys. The game reads its text at boot: a rebind shows from the
   next start.
 
-## Hit effects in LevelDat.bin (2026-11-08, level 1; analysis in progress)
+## Hit effects in LevelDat.bin (2026-11-08 / 11-10, levels 0 and 1; analysis in progress)
 
 - Effects are per level (levels\level_XX\LevelDat.bin); GlobData.bin has no effect names. LevelDat starts with a
   section table of (count, offset) pairs.
@@ -489,3 +495,12 @@ User report: the game froze when the PC went to sleep. Three things broke, all f
   Feather, paper, Polyblk02, fxdustgrey, fxDirtCloud, gradient changes the particles from hit enemies (dark /
   black chunks). BLACK is bloodless by design: enemies give off white hit sparks (TV Tropes). Next test: fxspark,
   fxspark2, fxSparkPop, fxsparks02, fxpopDS, AIFLash, fxglass, splinter.
+- **Effect probe** (d3d/draw.cpp, branch pc-mods): F8 in the game window counts every alpha-blended draw for 120
+  frames by (game callers, textures, shaders, blend) and logs it, rarest first; F7 the same for every draw. Level 0:
+  texture memory = LevelDat offset + 0x1E96800 (textures are loaded in file order), so a texture's data address names
+  it. All particles are drawn from 0x0015b8f6 (< 0x00175d64 < 0x00178c6d) with one pixel shader; shooting enemies adds
+  only particles (no opaque draws): clothbits, splinter, Polyblk02, dirt5, fxChipA, fxdustgrey (and Blast01). Those
+  textures recoloured do not change the enemy debris, which stays near black: the particle colour these get (vertex
+  colour or a constant, set by the game per spawn) is dark, not the textures. BLACK on the Xbox shows white hit sparks
+  on enemies, so this may be a port rendering difference. Next: log the colour these particle draws carry, then find
+  where the spawn sets it.
