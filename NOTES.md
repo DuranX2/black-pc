@@ -376,3 +376,103 @@ User report: the game froze when the PC went to sleep. Three things broke, all f
   BUFFERS (ORIGINAL / 2 / 4 / 8 MB, from the next start; `weapon_buffers_mb` in black.ini), `--buf-mb N` (up to 16).
   PAL: the same code 0x30 further on (xbe_va). Checked: 8 MB on NTSC-U and PAL, first mission loads and draws the
   pistol from the moved buffer, no "out of contiguous memory". Later, bigger levels at 8 MB not checked.
+
+## Menu keyboard and mouse (2026-11-08, not committed yet)
+
+- **Keys** (`input/bindings.cpp` kMenuKeys, fixed, not rebindable): menus take arrows / WASD (held keys repeat),
+  wheel notches as up / down, Enter / Space = select, Backspace / Esc = back (FEInputId 1-6). Esc no longer frees the
+  mouse in menus (the menu mouse frees it). Keys held across a play/menu switch or a key capture stay stale until
+  released (`stale_menu_keys`), so the Esc that pauses does not also back out of the pause menu.
+- **Menu script facts** (from a disassembly of FEMain / InGameOn / PseMenu, analysis only): every page with a menu
+  (28 in FEMain, 4 in InGameOn, 2 in PseMenu; none in Common/Core/Loading/Ring/WpnScope/cntrdisc) defines
+  `_global.BkMenuList` in its own DoInitAction (only if missing) and its Update calls `MyMenu.ProcessInput()` (no
+  arguments) each frame while externObject.FERelease is 0. ProcessInput copies externObject.FEInputId into mnInputId,
+  then 1/2/3/4 call `ChangeFocusButton(mFocusButton.buttonUp/Down/Left/Right)` (undefined = no move; sound,
+  selector, MovedCursor = true) and 5 runs the focused button's actionSelectGameCode / actionSelectPage /
+  actionSelectFunction, or, with none of them, mfuncFunctionBack (so select on a choice row acts as Back). The class
+  ends with `ASSetPropFlags(prototype, undefined, 1)` (DontEnum only: members can be replaced). A separate
+  `mFocusButton.ProcessInput()` is the button's own. Each movie's main timeline header holds the stage size 640x480
+  (+0x1C / +0x20); the picture shows that stage stretched in 4:3 and widescreen. The game's scripts never use typeof
+  or ToInteger; they do use Less2, Greater, Subtract, Add2.
+- **Menu mouse** (`fe/menu_mouse.cpp`, `menu_mouse = 1` in black.ini, `--no-menu-mouse`): built into every page of the
+  three containers that mentions BkMenuList (`pages.cpp` add_menu_mouse, after the PC SETTINGS edits). A DoAction
+  appended to frame 0 (after the class definitions and the page script) wraps `BkMenuList.prototype.ProcessInput`
+  once, on the class's own page (guard: `prototype.pcMouse`), and adds the methods pcHit / pcWalk. The wrapper
+  hit-tests the focused button and, when the cursor moved, the buttons along the four links (up to 24 each);
+  it then sets FEInputId to the step toward the button under the cursor, one per frame, so focus moves by the game's
+  own code. Any real input cancels the walk; a cursor at rest moves nothing. It reports FEPCMouseState (1 over the
+  focus, 2 choice row, 4 left half, 8 has a select action, 16 hitTest answered, 32 getBounds answered) and the focus
+  bounds FEPCMouseB0..3; the port gives FEPCMouseOn / X / Y / Move. Clicks (`menu_mouse_update`, each front-end
+  update): left = select on a button with an action, left / right by the half on a choice row; right = back; wheel
+  = up / down. The window (`d3d/host.cpp`) counts clicks and wheel notches instead of capturing while a menu page is
+  up (not in play, no hint, a page name set); play takes the mouse again.
+- First test (2026-11-08): Apt's hitTest answers (a boolean) but never true for stage points, and getBounds returns
+  the clip's local box whatever the target space (e.g. -25,-96 - 117,-73). pcHit therefore takes c.getBounds(c)
+  and places it through the clip and each _parent (`_x`, `_y`, `_xscale`, `_yscale`): boxes then match the cursor,
+  hover and clicks work. Walking one step per frame was slow on the name-entry grid, so the wrapper now jumps
+  next to the target with ChangeFocusButton(pcPrev) and takes only the last step through FEInputId (so MovedCursor
+  and the page's own step code still run).
+- **Name-entry page** (FEMain `virtualkeyboard`, page name compared case-insensitively at FE +0x3840): its key buttons
+  are KeyBoardChar objects (extends BkMenuButton; members alphabet / symbol / accent / upperAlphabet / upperAccent,
+  textObject.variable = the shown character) in the page's arrays Chars_TopRow (1-9, 0), Chars_MiddleTop (a-j),
+  Chars_MiddleBottom (k-t), Chars_Bottom (u-z); KeyPress() types MyMenu.GetFocusButton(), DoSpace() / DONE() /
+  SetToAlphabet() are page functions, keysMode / keyMode_ALPHABET the set shown, and SetFunctionBack(BackSpace)
+  makes Back the backspace. Typing (`menu_mouse.cpp` emit_typing): the window keeps WM_CHAR letters, digits, space
+  and Enter while that page is up; the port gives one at a time (FEPCTypeCmd / Row / Col / Seq, the page answers
+  FEPCTypeAck), the wrapper focuses the key and calls KeyPress (DoSpace, DONE for space and Enter). WASD, Space and
+  Enter are not menu keys on that page; arrows, wheel, Backspace and Esc are.
+- Size: each patched page grows ~10 KB (5.9 KB code plus constants; rebuilding a page also adds 10-17 KB, as for the
+  PC SETTINGS pages). PseMenu.bin loads into a small heap (see the pause menu notes): roughly +45 KB there. Watch the
+  pause menu in later, bigger missions.
+- To check: whether Apt's hitTest / getBounds answer (the log's "[menu mouse]" lines), the hit boxes on each page,
+  pages with their own grids (virtualkeyboard, map, unlockweapons, feaudio have no BkMenuList: keys and pad only).
+
+## Key prompts in the game's text (2026-11-08, not committed yet)
+
+- The fonts (language\fonts\Big.bin / Small.bin) draw pad icons for some characters in MainXX.bin. **U+F000 + n is
+  "the button bound to action n"** (n = the binding-table index of the actions list above): F009 fire, F00B reload,
+  F00C crouch, F00E / F00F weapon up / down, F010 aim, F01B grenade, F01E firing mode, F01F suppressor, F020 melee,
+  F021 health pack; MainUS uses each in hint text ("<icon> to reload your weapon"). Fixed pad icons: U+00B9 / B2 /
+  B3 / B0 face buttons (² = A in "press ² to save / to start / for info"), U+25B2 / BC / BA / C4 D-pad,
+  U+250C / 2510 / 2514 / 2518 triggers and sticks, U+2665 a repeat mark; these appear in the menus' prompts and the
+  cheat-code sequences ("PRESS ▲ :", "CLICK ┘ ♥♥♥♥L  :") and as lone one-icon strings.
+- The game's text never uses square brackets (the font may lack them); parentheses and angle brackets do occur.
+- `key_prompts` (fe/pages.cpp, in patch_strings; black.ini key_prompts, --pad-prompts): each U+F0nn becomes
+  "(KEY)", the first key bound to action n (bindings::prompt_name: LMB / RMB / MMB / MOUSE 4/5 / WHEEL UP/DOWN,
+  else the key's name in upper case, ASCII only); an unbound action keeps its icon. The hint "... to continue"
+  (key 0xD06FD1C1, closed with Enter by the port) says (ENTER), and "press ²" outside the cheat codes says (ENTER).
+  19 strings change in MainUS with the default keys. The game reads its text at boot: a rebind shows from the
+  next start.
+
+## Hit effects in LevelDat.bin (2026-11-08, level 1; analysis in progress)
+
+- Effects are per level (levels\level_XX\LevelDat.bin); GlobData.bin has no effect names. LevelDat starts with a
+  section table of (count, offset) pairs.
+- Materials (0x62e04, 16-byte name pairs: category / subtype, e.g. Flesh / Player, Flesh / Generic), then 48-byte
+  records with hashed ids (0x63600), then one 16-byte entry per collision material 0..0x2a (0x639f0: RGBA bytes,
+  u16 index, flags; colours look like debug colours), then 40-byte impact event names (0x63cd0: "Bullet Concrete
+  Impact", ..., "fleshimpacts", ..., "playerhurt", "Helmet Hit").
+- **Sprite emitter templates**: 0xC0-byte records from 0x810f0, ten of them in level 1 (8 x texture "fxspark",
+  2 x "fxspark2"): +0x00 texture name (over a default "No texture name set!"), +0x40 four RGBA colour keys
+  (floats 0-1), +0x80 sizes / speeds, +0x90 gravity (-9.81, -5, -20). Their colours: grey-blue (0, 6, 7) and
+  brown / tan (1-5, 8, 9).
+- Spawner records follow (0x81870...): 128-bit hashed template ids, counts, speeds, spread angles, no colours.
+- Effect textures from 0x9ad44 (~0x1600 apart): fx_explod, fxChipA, fxdebris2, fxDirtCloud, fxdust..., fxsquid;
+  a texture named "squib" at 0xbf044.
+- **The first mission is levels\level_00** (folders count from 0; there is no level_02): the game opens
+  Levels\Level_00\LevelDat.bin. Level 0 has 8 sprite emitters from 0x674b0 (6 fxspark, 2 fxspark2, same colours as
+  level 1's); only level_01 names "fleshimpacts". Emitter counts: L0 8, L1 10, L3 12, L4 9, L5 8, L6 9, L7 8, L8 12.
+  The override folder logs "files: <path> from <override>" when a file is replaced.
+- Earlier plan, on level_01 by mistake (never loaded) (mods\colortest, colortest.bat = black.exe --game-override mods\colortest): each of the ten emitters a
+  different colour (0 red, 1 green, 2 blue, 3 yellow, 4 magenta, 5 cyan, 6 orange, 7 white, 8 black, 9 purple),
+  opacity kept, to find the one used when bullets hit characters.
+- **Texture records** (LevelDat / Unit files): header at name - 0x44 ("01 00 04 00 80 00 ..."), u32 format / width /
+  height at name - 0x10 (0x0C DXT1, 0x0E DXT3, 0x0F DXT5, 0x3A other), name at +0, mip level count at name + 0x21,
+  block data from name + 0x3C (DXT blocks in order, colour block at +8 in DXT3/5). Tinting the 565 endpoints
+  recolours a texture in place (scratch tool fxtint.py on the PC side).
+- Colour tests on level 0 (user, 2026-11-08/10): sprite emitters 1 and 2 (green / blue) = metal sparks; texture
+  squib = metal hit, fxsquid = wall sparks, conc_bits / conchunk = wall debris; Unit_01 Debris / Debrisedge = the
+  level's debris piles. None of clothbits, Col_debris, RedRock, shrapnel, fxChipA, piekel, fxdebris2, dirt1/2/5,
+  Feather, paper, Polyblk02, fxdustgrey, fxDirtCloud, gradient changes the particles from hit enemies (dark /
+  black chunks). BLACK is bloodless by design: enemies give off white hit sparks (TV Tropes). Next test: fxspark,
+  fxspark2, fxSparkPop, fxsparks02, fxpopDS, AIFLash, fxglass, splinter.

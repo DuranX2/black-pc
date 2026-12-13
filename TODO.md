@@ -70,3 +70,11 @@ Open work on the BLACK PC port. Findings and addresses live in `NOTES.md`; this 
 
 - [ ] Where the Xbox re-fits the viewport to a smaller render target (the light-shaft pass relies on it; the HLE
       re-fits on every SetRenderTarget, see `fit_viewport`).
+
+## Menu mouse (2026-11-08)
+
+- [ ] First test: does Apt's hitTest or getBounds answer (black.log "[menu mouse]")? Hover, click, right click, wheel
+      on the title menu, Options, PC SETTINGS, KEY BINDINGS, the pause menu and its PC SETTINGS page.
+- [ ] Pause menu memory in later missions with the bigger PseMenu.bin.
+- [ ] Pages without BkMenuList (virtual keyboard, map, unlocks weapons, FE audio): mouse support of their own.
+- [ ] A PC SETTINGS > CONTROLS row for the menu mouse (black.ini / --no-menu-mouse only for now).

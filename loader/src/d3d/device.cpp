@@ -1296,6 +1296,7 @@ uint32_t __stdcall D3DDevice_Swap(uint32_t Flags)
     capture_frame();
     uint32_t frames = ++g_frame_count;
     memdump_frame(frames);
+    fxprobe_frame_end();
     if (g_cfg.debug_frame && frames == (g_cfg.debug_frame_end ? g_cfg.debug_frame_end : g_cfg.debug_frame)) {
         dump_render_targets(frames);
         char tag[32];

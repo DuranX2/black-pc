@@ -80,6 +80,8 @@ struct Config {
     float lean_angle = 10.0f;  // tactical lean (input/lean.cpp): roll in degrees and eye shift in metres at full lean
     float lean_offset = 0.35f; // (--lean-angle, --lean-offset)
     bool reload_blur = true;   // the game's screen blur while reloading (reload_blur.cpp; --no-reload-blur, PC SETTINGS)
+    bool menu_mouse = true;    // point and click in the menus (fe/menu_mouse.cpp; --no-menu-mouse, black.ini menu_mouse)
+    bool key_prompts = true;   // hint text names the bound keys, not pad icons (fe/pages.cpp; --pad-prompts, key_prompts)
     float fov = 70.0f;         // horizontal field of view in play, degrees (fov.cpp; --fov, PC SETTINGS; the game's is 70)
     bool skip_movies = true;   // A / START skip any movie, also unseen ones (input/movies.cpp; --no-movie-skip, PC SETTINGS)
     bool known_build = false;  // the XBE is the address-table source build (NTSC-U)

@@ -6,6 +6,8 @@
 #include <shellapi.h>
 
 #include <algorithm>
+#include <cstring>
+#include <mutex>
 #include <string>
 
 // Common controls 6 (themed message boxes): a manifest dependency the linker
@@ -34,6 +36,13 @@ WINDOWPLACEMENT g_windowed_place = {sizeof(WINDOWPLACEMENT)};
 std::atomic<bool> g_captured{false};
 std::atomic<int> g_mouse_dx, g_mouse_dy, g_wheel, g_buttons;
 bool g_hold_left; // the capturing click: masked until released
+// Menu mouse: the cursor stays free; clicks and wheel notches go to the menus (fe/menu_mouse.cpp).
+std::atomic<bool> g_menu_mouse{false};
+std::atomic<int> g_menu_left, g_menu_right, g_menu_wheel;
+// Typing on the name-entry page: characters from WM_CHAR, for fe/menu_mouse.cpp.
+std::atomic<bool> g_menu_typing{false};
+std::mutex g_typed_lock;
+std::string g_typed;
 constexpr UINT WM_APP_CAPTURE = WM_APP + 0x52; // wParam: 1 = capture, 0 = release (request_capture)
 constexpr UINT WM_APP_FULLSCREEN = WM_APP + 0x53; // wParam: 1 = fullscreen, 0 = windowed (set_fullscreen)
 
@@ -203,7 +212,27 @@ LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         if ((wp & 0xFFF0) == SC_KEYMENU) return 0; // Alt / F10 must not open the system menu by keyboard and stall input
         break;
     case WM_LBUTTONDOWN:
+        if (g_menu_mouse && !g_captured) { // a click in a menu, not a capture
+            g_menu_left++;
+            return 0;
+        }
         capture_mouse(true);
+        return 0;
+    case WM_RBUTTONDOWN:
+        if (g_menu_mouse && !g_captured) g_menu_right++;
+        return 0;
+    case WM_CHAR:
+        if (g_menu_typing && wp < 0x80 && ((wp >= '0' && wp <= '9') || ((wp | 0x20) >= 'a' && (wp | 0x20) <= 'z') ||
+                                          wp == ' ' || wp == '\r')) {
+            std::lock_guard<std::mutex> lock(g_typed_lock);
+            if (g_typed.size() < 64) g_typed += (char)wp;
+        }
+        return 0;
+    case WM_MOUSEWHEEL:
+        if (g_menu_mouse && !g_captured) {
+            int d = GET_WHEEL_DELTA_WPARAM(wp);
+            g_menu_wheel += d / WHEEL_DELTA ? d / WHEEL_DELTA : (d > 0 ? 1 : -1);
+        }
         return 0;
     case WM_ACTIVATE:
         if (LOWORD(wp) == WA_INACTIVE) capture_mouse(false);
@@ -358,6 +387,62 @@ void set_fullscreen(bool on)
 bool fullscreen() { return g_hwnd && is_fullscreen(); }
 
 int mouse_buttons() { return g_captured ? g_buttons.load() : 0; }
+
+void set_menu_mouse(bool on)
+{
+    if (on == g_menu_mouse) return;
+    g_menu_mouse = on;
+    g_menu_left = g_menu_right = g_menu_wheel = 0; // nothing from before carries over
+    if (on && g_captured) request_capture(false);
+}
+
+bool menu_mouse() { return g_menu_mouse; }
+
+bool cursor_stage(float *x, float *y)
+{
+    if (!g_hwnd || GetForegroundWindow() != g_hwnd) return false;
+    POINT p;
+    if (!GetCursorPos(&p) || !ScreenToClient(g_hwnd, &p)) return false;
+    // the picture inside the client area, as frame_layout places it (the scale-down for oversized windows keeps the
+    // proportions, so the same fractions hold)
+    int cw = std::max(1, g_win_w.load()), ch = std::max(1, g_win_h.load());
+    int pw = cw, ph = cw * g_aspect_h / g_aspect_w;
+    if (ph > ch) {
+        ph = ch;
+        pw = ch * g_aspect_w / g_aspect_h;
+    }
+    int x0 = (cw - pw) / 2, y0 = (ch - ph) / 2;
+    if (p.x < x0 || p.y < y0 || p.x >= x0 + pw || p.y >= y0 + ph) return false;
+    *x = (p.x - x0) * 640.0f / pw;
+    *y = (p.y - y0) * 480.0f / ph;
+    return true;
+}
+
+void set_menu_typing(bool on)
+{
+    if (on == g_menu_typing) return;
+    g_menu_typing = on;
+    std::lock_guard<std::mutex> lock(g_typed_lock);
+    g_typed.clear();
+}
+
+bool menu_typing() { return g_menu_typing; }
+
+int menu_typed(char *out, int max)
+{
+    std::lock_guard<std::mutex> lock(g_typed_lock);
+    int n = std::min<int>(max, (int)g_typed.size());
+    memcpy(out, g_typed.data(), n);
+    g_typed.erase(0, n);
+    return n;
+}
+
+void menu_mouse_take(int *left, int *right, int *wheel)
+{
+    *left = g_menu_left.exchange(0);
+    *right = g_menu_right.exchange(0);
+    *wheel = g_menu_wheel.exchange(0);
+}
 
 void mouse_take(int *dx, int *dy, int *wheel)
 {

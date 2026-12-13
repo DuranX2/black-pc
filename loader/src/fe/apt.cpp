@@ -569,6 +569,13 @@ void Asm::land(size_t at)
     memcpy(b_.data() + at, &off, 4);
 }
 
+void Asm::branch_back(uint8_t code, size_t mark)
+{
+    size_t at = branch(code);
+    int32_t off = (int32_t)mark - (int32_t)(at + 4); // negative: from the end of the operand back to the mark
+    memcpy(b_.data() + at, &off, 4);
+}
+
 uint32_t Asm::finish()
 {
     b_.push_back(0);

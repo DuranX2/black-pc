@@ -24,6 +24,8 @@
 #include "common.h"
 #include "fe/apt.h"
 #include "fe/bind_list.h"
+#include "fe/menu_mouse.h"
+#include "input/bindings.h"
 #include "fe/pause_ui.h"
 #include "fe/pc_settings.h"
 #include "fe/vars.h"
@@ -977,6 +979,27 @@ bool write_file(const std::wstring &path, const Bytes &data)
     return (bool)f;
 }
 
+// The menu mouse (fe/menu_mouse.cpp) on every page of a container that has a menu; a page it cannot change keeps
+// its keys and pad only.
+void add_menu_mouse(Container &c, const wchar_t *file)
+{
+    if (!g_cfg.menu_mouse) return;
+    int patched = 0;
+    for (const std::string &name : c.order) {
+        Bytes &data = c.movies[name];
+        if (!menu_mouse_wanted(data.data(), data.size())) continue;
+        try {
+            Movie mv(data);
+            menu_mouse_patch(mv);
+            data = mv.build();
+            patched++;
+        } catch (const std::exception &e) {
+            logf("fe: menu mouse: %s %s left as it is (%s)", narrow(file).c_str(), name.c_str(), e.what());
+        }
+    }
+    logf("fe: menu mouse: %d pages in %s", patched, narrow(file).c_str());
+}
+
 // one container: read it, let edit() change it, keep the result; false (logged) if it does not fit
 bool rebuild(const std::wstring &game_dir, const wchar_t *file, const std::function<void(Container &)> &edit, Bytes &out)
 {
@@ -990,6 +1013,7 @@ bool rebuild(const std::wstring &game_dir, const wchar_t *file, const std::funct
         Container c;
         c.parse(in);
         edit(c);
+        add_menu_mouse(c, file);
         out = c.build();
         return true;
     } catch (const std::exception &e) {
@@ -1025,6 +1049,40 @@ std::vector<Replacement> text_replacements()
     return {std::begin(kEnglish), std::end(kEnglish)};
 }
 
+// Key prompts: the game's hint text names buttons with characters its fonts draw as pad icons. U+F000 + n (UTF-8
+// EF 80 80+n) is "the button bound to action n" (n = the binding-table index: F009 fire, F00B reload, F00C crouch,
+// F00E / F00F weapon up / down, F010 aim, F01B grenade, F01E firing mode, F01F suppressor, F020 melee, F021 health
+// pack); these become the first key bound to that action, in parentheses ("(R) to reload your weapon"; the HUD
+// font has parentheses, the game's text never uses square brackets). An action with no key keeps its icon.
+// Exceptions: the hint "... to continue" (key 0xD06FD1C1) is closed with Enter in the port, not the reload key; and
+// "press ²" (U+00B2, the A button) in the menus' prompts is Enter. The cheat-code sequences ("PRESS ▲ :") and the
+// lone icon strings stay pad buttons. black.ini key_prompts = 0 (--pad-prompts) keeps every icon.
+std::string key_prompts(uint32_t key, const std::string &s)
+{
+    if (!g_cfg.key_prompts) return s;
+    std::string t;
+    for (size_t i = 0; i < s.size(); i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == 0xEF && i + 2 < s.size() && (unsigned char)s[i + 1] == 0x80 && ((unsigned char)s[i + 2] & 0xC0) == 0x80) {
+            int action = (unsigned char)s[i + 2] - 0x80;
+            std::string name = key == 0xD06FD1C1 ? "ENTER" : bindings::prompt_name(action);
+            if (!name.empty()) {
+                t += "(" + name + ")";
+                i += 2;
+                continue;
+            }
+        }
+        bool cheat = s.size() > 2 && s.compare(s.size() - 2, 2, " :") == 0;
+        if (c == 0xC2 && i + 1 < s.size() && (unsigned char)s[i + 1] == 0xB2 && s.size() > 2 && !cheat) {
+            t += "(ENTER)";
+            i += 1;
+            continue;
+        }
+        t += (char)c;
+    }
+    return t;
+}
+
 // The game's text (language\strings\MainXX.bin: a magic word, a word, the count n, the table offset 16; n offsets,
 // ascending; each entry a 4-byte key (entries sorted by key) and a NUL-terminated string, padded to 4 bytes except the
 // last): the file the resolved language makes the game read, patched so its messages name a PC. Keys and order stay;
@@ -1042,7 +1100,7 @@ bool patch_strings(const std::wstring &game_dir, const std::wstring &out_root)
         uint32_t n = rd(in, 8), table = rd(in, 12);
         if (table != 16 || table + 4ull * n > in.size()) throw Error("no string table");
         Bytes out(in.begin(), in.begin() + table + 4 * n);
-        int changed = 0;
+        int changed = 0, prompts = 0;
         for (uint32_t i = 0; i < n; i++) {
             uint32_t at = rd(in, table + 4 * i), end = i + 1 < n ? rd(in, table + 4 * (i + 1)) : (uint32_t)in.size();
             if (at + 4 > end || end > in.size()) throw Error("an entry out of order");
@@ -1051,6 +1109,9 @@ bool patch_strings(const std::wstring &game_dir, const std::wstring &out_root)
                 for (size_t p = t.find(r.from); p != std::string::npos; p = t.find(r.from, p + strlen(r.to)))
                     t.replace(p, strlen(r.from), r.to);
             changed += t != s;
+            std::string keyed = key_prompts(rd(in, at), t);
+            prompts += keyed != t;
+            t = keyed;
             wr(out, table + 4 * i, (uint32_t)out.size());
             out.insert(out.end(), in.begin() + at, in.begin() + at + 4);
             out.insert(out.end(), t.begin(), t.end());
@@ -1058,7 +1119,8 @@ bool patch_strings(const std::wstring &game_dir, const std::wstring &out_root)
             while (i + 1 < n && out.size() % 4) out.push_back(0);
         }
         if (!write_file(out_root + rel, out)) return false;
-        logf("fe: game text (%s): %d strings name the PC instead of the Xbox", language_name().c_str(), changed);
+        logf("fe: game text (%s): %d strings name the PC instead of the Xbox, %d button prompts show keys",
+             language_name().c_str(), changed, prompts);
         return true;
     } catch (const std::exception &e) {
         logf("fe: %s is not laid out as expected (%s)", narrow(game_dir + rel).c_str(), e.what());

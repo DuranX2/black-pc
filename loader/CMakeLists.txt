@@ -34,6 +34,7 @@ add_library(blackrt SHARED
   src/fe/pages.cpp
   src/fe/bind_list.cpp
   src/fe/pause_ui.cpp
+  src/fe/menu_mouse.cpp
   src/input/mouselook.cpp
   src/input/autoaim.cpp
   src/input/lean.cpp

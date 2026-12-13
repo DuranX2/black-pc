@@ -112,6 +112,8 @@ public:
     Asm &function2(const std::string &name, const std::function<void(Asm &)> &body, uint16_t flags = 0x12A, uint16_t regs = 4);
     size_t branch(uint8_t op); // BranchIfTrue (0x9D) / BranchAlways (0x99) to a later land()
     void land(size_t branch_at);
+    size_t here() const { return b_.size(); }  // a loop's start, for branch_back()
+    void branch_back(uint8_t op, size_t mark); // BranchIfTrue / BranchAlways back to here() as it was
     uint32_t finish(); // the stream's offset
 
     Asm &get_var() { return op(0x1C); }

@@ -13,9 +13,12 @@
 #include "fov.h"
 #include "perf.h"
 
+#include <intrin.h> // _AddressOfReturnAddress (VS 2022 does not bring it in through the other headers)
 #include <wincodec.h>
 
+#include <algorithm>
 #include <cstring>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -672,6 +675,72 @@ std::string game_callers(const uint32_t *sp)
     return out;
 }
 
+// ---- Effect probe (F8 in the game window; F7 for every draw, opaque ones too): for the next 120 frames every
+// alpha-blended draw is counted by
+// (game callers, texture 0 / 1, pixel shader, blend), then written to the log, so an effect on screen can be tied
+// to its texture and code. Texture data is identified by its first bytes (the block data of a texture record
+// in the game's files starts the same way), formats and sizes from PixelContainer::Format.
+struct ProbeEntry {
+    uint32_t draws = 0, frames = 0, last_frame = ~0u;
+    std::string tex0, tex1;
+};
+std::unordered_map<std::string, ProbeEntry> g_probe;
+uint32_t g_probe_left, g_probe_number;
+bool g_probe_all; // F7: opaque draws too
+
+// 24 bytes at p as hex into out (49 bytes); false if the memory cannot be read. No C++ objects here (__try).
+bool probe_bytes(const uint8_t *p, char *out)
+{
+    static const char kHex[] = "0123456789abcdef";
+    __try {
+        for (int i = 0; i < 24; i++) {
+            out[2 * i] = kHex[p[i] >> 4];
+            out[2 * i + 1] = kHex[p[i] & 15];
+        }
+        out[48] = 0;
+        return true;
+    } __except (1) {
+        return false;
+    }
+}
+
+std::string probe_texture(const Resource *r)
+{
+    if (!r || !r->Data) return "none";
+    const PixelContainer *pc = (const PixelContainer *)r;
+    uint32_t fmt = (pc->Format >> FMT_FORMAT_SHIFT) & 0xFF;
+    uint32_t w = 1u << ((pc->Format >> FMT_USIZE_SHIFT) & 0xF), h = 1u << ((pc->Format >> FMT_VSIZE_SHIFT) & 0xF);
+    uint32_t levels = (pc->Format >> FMT_MIPMAP_SHIFT) & 0xF;
+    char bytes[49];
+    if (!probe_bytes((const uint8_t *)phys_to_virt(pc->Data), bytes)) strcpy(bytes, "(unreadable)");
+    char head[160];
+    snprintf(head, sizeof head, "data %08x fmt 0x%02x %ux%u lv %u bytes %s", pc->Data, fmt, w, h, levels, bytes);
+    return head;
+}
+
+void probe_draw()
+{
+    const uint32_t *rs = render_state();
+    if (!rs[XRS_ALPHABLENDENABLE] && !g_probe_all) return;
+    std::string from = game_callers((const uint32_t *)_AddressOfReturnAddress());
+    char key[512];
+    snprintf(key, sizeof key, "from %s | tex0 %08x tex1 %08x | ps 0x%x vs 0x%x | blend %u 0x%x/0x%x op 0x%x | z write %u",
+             from.c_str(), g_st.textures[0] ? g_st.textures[0]->Data : 0, g_st.textures[1] ? g_st.textures[1]->Data : 0,
+             g_st.pixel_shader, g_st.vertex_shader, rs[XRS_ALPHABLENDENABLE], rs[XRS_SRCBLEND], rs[XRS_DESTBLEND],
+             rs[XRS_BLENDOP], rs[XRS_ZWRITEENABLE]);
+    ProbeEntry &e = g_probe[key];
+    if (!e.draws) {
+        e.tex0 = probe_texture(g_st.textures[0]);
+        e.tex1 = probe_texture(g_st.textures[1]);
+    }
+    e.draws++;
+    uint32_t f = g_frame_count.load();
+    if (e.last_frame != f) {
+        e.frames++;
+        e.last_frame = f;
+    }
+}
+
 void debug_draw(const char *what, const DrawCtx &ctx, uint32_t prim, uint32_t count, const float *verts, uint32_t stride_floats)
 {
     if (g_debug_draws < 0) g_debug_draws = (int)g_cfg.debug_draws;
@@ -765,6 +834,37 @@ void set_decl(IDirect3DDevice9 *d, IDirect3DVertexDeclaration9 *decl)
 
 } // namespace
 
+// Once per presented frame (device.cpp): F8 starts an effect probe; at its end, the counts go to the log, the
+// effects drawn in fewer frames first (a short burst like a hit stands out from what is on screen all the time).
+void fxprobe_frame_end()
+{
+    static bool s_was_down;
+    bool front = host3d::window() && GetForegroundWindow() == host3d::window();
+    bool f8 = front && (GetAsyncKeyState(VK_F8) & 0x8000), f7 = front && (GetAsyncKeyState(VK_F7) & 0x8000);
+    bool down = f7 || f8;
+    if (down && !s_was_down && !g_probe_left) {
+        g_probe.clear();
+        g_probe_left = 120;
+        g_probe_all = f7;
+        logf("[fxprobe] capture %u started: %u frames, %s", ++g_probe_number, g_probe_left,
+             g_probe_all ? "every draw" : "blended draws");
+    }
+    s_was_down = down;
+    if (!g_probe_left || --g_probe_left) return;
+    std::vector<std::pair<std::string, ProbeEntry>> all(g_probe.begin(), g_probe.end());
+    std::sort(all.begin(), all.end(), [](const auto &a, const auto &b) {
+        return a.second.frames != b.second.frames ? a.second.frames < b.second.frames : a.second.draws > b.second.draws;
+    });
+    logf("[fxprobe] capture %u: %zu kinds of %s", g_probe_number, all.size(), g_probe_all ? "draw" : "blended draw");
+    for (const auto &[key, e] : all) {
+        logf("[fxprobe]   %u frames, %u draws: %s", e.frames, e.draws, key.c_str());
+        logf("[fxprobe]       tex0 %s", e.tex0.c_str());
+        if (e.tex1 != "none") logf("[fxprobe]       tex1 %s", e.tex1.c_str());
+    }
+    logf("[fxprobe] capture %u done", g_probe_number);
+    g_probe.clear();
+}
+
 // After a fullscreen pass: set everything again at the next draw instead of trusting the state block's restore
 // (a laptop with Intel graphics crashed in a vertex copy inside D3D9 after the cache was added).
 void forget_sent_shaders()
@@ -827,6 +927,7 @@ bool begin_draw(DrawCtx &ctx)
         g_fog_table_sent = fog_table;
     }
     g_st.draws++;
+    if (g_probe_left) probe_draw();
     return true;
 }
 

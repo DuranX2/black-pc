@@ -24,6 +24,20 @@ void set_fullscreen(bool on);  // from any thread (PC SETTINGS > VIDEO > FULLSCR
 bool fullscreen();
 void mouse_take(int *dx, int *dy, int *wheel);
 int mouse_buttons();
+// Menu mouse (fe/menu_mouse.cpp): while on, the cursor stays visible and free, and clicks and wheel notches in the
+// window are counted for the menus instead of capturing the mouse. From any thread.
+void set_menu_mouse(bool on);
+bool menu_mouse();
+// The cursor in the menus' 640x480 stage (the picture, without the black bars); false outside the picture or
+// when the window is not in front.
+bool cursor_stage(float *x, float *y);
+// Since the last call: left / right clicks and wheel notches (+ = away from the user) while the menu mouse was on.
+void menu_mouse_take(int *left, int *right, int *wheel);
+// Typing on the name-entry page: while on, the window keeps the characters typed (letters, digits, space, Enter as
+// '\r'); menu_typed hands them over (up to max, the rest stays). From any thread.
+void set_menu_typing(bool on);
+bool menu_typing();
+int menu_typed(char *out, int max);
 IDirect3DDevice9 *dev();
 // INTZ: a depth-stencil format that can also be sampled as a texture (driver extension, all current GPUs)
 constexpr D3DFORMAT FMT_INTZ = (D3DFORMAT)MAKEFOURCC('I', 'N', 'T', 'Z');

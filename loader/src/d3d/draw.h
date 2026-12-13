@@ -14,6 +14,7 @@ void draw_inline_array(uint32_t prim, const uint32_t *data, uint32_t dwords);
 
 // The shaders / vertex input the draws remember having sent are unknown again (after a fullscreen pass).
 void forget_sent_shaders();
+void fxprobe_frame_end(); // F8 effect probe: once per presented frame
 // After a device Reset: Direct3D is back at its defaults, so every state, texture and shader the draws remember
 // having sent is unknown again.
 void forget_sent_state();

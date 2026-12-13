@@ -96,6 +96,8 @@ void usage()
            "  --autoaim         the game's auto-aim (the view pulling toward enemies), off by default; --no-autoaim\n"
            "  --lean-angle D    tactical lean: view roll at full lean in degrees (default 10); --lean-offset M: eye shift (0.35; PC SETTINGS > TWEAKS)\n"
            "  --no-reload-blur  no screen blur while reloading (default: on, as the original); --reload-blur\n"
+           "  --no-menu-mouse   keyboard and controller only in the menus (default: point and click); --menu-mouse\n"
+           "  --pad-prompts     hints show the pad's button icons (default: the bound keys); --key-prompts\n"
            "  --fov D           horizontal field of view in play, 50-120 degrees (default 70, the game's; PC SETTINGS > VIDEO)\n"
            "  --no-movie-skip   movies skip only as in the original (default: A / START skip every movie)\n"
            "  --no-pc-menus     no PC SETTINGS pages in the game's Options menu (built at start into cache\\menus\n"
@@ -227,6 +229,10 @@ bool parse_args()
             else g_cfg.lean_offset = std::clamp(f, -2.0f, 2.0f);
         } else if (a == L"--no-reload-blur") { g_cfg.reload_blur = false; settings_mark_cli("reloadblur"); }
         else if (a == L"--reload-blur") { g_cfg.reload_blur = true; settings_mark_cli("reloadblur"); }
+        else if (a == L"--no-menu-mouse") { g_cfg.menu_mouse = false; settings_mark_cli("menu_mouse"); }
+        else if (a == L"--menu-mouse") { g_cfg.menu_mouse = true; settings_mark_cli("menu_mouse"); }
+        else if (a == L"--pad-prompts") { g_cfg.key_prompts = false; settings_mark_cli("key_prompts"); }
+        else if (a == L"--key-prompts") { g_cfg.key_prompts = true; settings_mark_cli("key_prompts"); }
         else if (a == L"--fov") {
             settings_mark_cli("fov");
             std::wstring v;

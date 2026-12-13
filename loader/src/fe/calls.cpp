@@ -13,6 +13,7 @@
 #include "common.h"
 #include "d3d/host.h"
 #include "fe/bind_list.h"
+#include "fe/menu_mouse.h"
 #include "fe/pause_ui.h"
 #include "fe/pc_settings.h"
 #include "input/bindings.h"
@@ -120,6 +121,7 @@ const Handler kHandlers[] = {
 // The thunk's callee: true when the port took the call (the dispatcher then returns at once).
 static int __cdecl fe_dispatch(uint8_t *fe)
 {
+    menu_mouse_update(); // registers its values on the first call, before fe_vars_poll puts them in the table
     fe_vars_poll();
     static int s_tick;
     bool tick = s_tick++ % 15 == 0; // values changed elsewhere (hotkeys, the window)
