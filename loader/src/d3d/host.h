@@ -19,25 +19,20 @@ void frame_layout(RECT *frame, RECT *picture);
 // Mouse while captured (a click in the window captures it; focus loss releases): raw counts since the last
 // call, wheel notches (+ = away from the user), buttons bit 0-4 = left, right, middle, X1, X2.
 bool mouse_captured();
+// Menus (input/menu_mouse.cpp): while on, a click does not capture the mouse and the wheel counts for menu_wheel_take.
+void set_menu_mode(bool on);
+void set_cursor_hidden(bool on); // no cursor over the window while on (a movie plays)
+int menu_wheel_take();
+// The cursor over the game's picture while the mouse is not captured and the window is in front: 0..1 across and down.
+bool cursor_in_picture(float *x, float *y);
 void request_capture(bool on); // from any thread; capturing needs the window in front
 void set_fullscreen(bool on);  // from any thread (PC SETTINGS > VIDEO > FULLSCREEN)
 bool fullscreen();
+// From any thread after a render-size change: fullscreen at a fixed height (480P-2160P) switches the display to a
+// mode of that height while the game is in front; otherwise the desktop mode (host.cpp apply_display_mode).
+void update_display_mode();
 void mouse_take(int *dx, int *dy, int *wheel);
 int mouse_buttons();
-// Menu mouse (fe/menu_mouse.cpp): while on, the cursor stays visible and free, and clicks and wheel notches in the
-// window are counted for the menus instead of capturing the mouse. From any thread.
-void set_menu_mouse(bool on);
-bool menu_mouse();
-// The cursor in the menus' 640x480 stage (the picture, without the black bars); false outside the picture or
-// when the window is not in front.
-bool cursor_stage(float *x, float *y);
-// Since the last call: left / right clicks and wheel notches (+ = away from the user) while the menu mouse was on.
-void menu_mouse_take(int *left, int *right, int *wheel);
-// Typing on the name-entry page: while on, the window keeps the characters typed (letters, digits, space, Enter as
-// '\r'); menu_typed hands them over (up to max, the rest stays). From any thread.
-void set_menu_typing(bool on);
-bool menu_typing();
-int menu_typed(char *out, int max);
 IDirect3DDevice9 *dev();
 // INTZ: a depth-stencil format that can also be sampled as a texture (driver extension, all current GPUs)
 constexpr D3DFORMAT FMT_INTZ = (D3DFORMAT)MAKEFOURCC('I', 'N', 'T', 'Z');

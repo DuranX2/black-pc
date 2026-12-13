@@ -16,7 +16,7 @@ The game is fully playable. Please report problems in the issue tracker and incl
 
 - Any render resolution (720p to 4K and beyond, or a multiple of the window size), anti-aliasing
 - Widescreen 16:9 (the game's own widescreen mode) or 4:3, adjustable field of view
-- 60 fps (the default) or the original 30 fps
+- 60 fps (the default) or the original 30 fps; more than 60 is not offered (the game steps a fixed time per frame), and when the PC cannot keep up the game slows down rather than skipping frames (the log says so)
 - Mouse look, with the weapon swaying as it does with the stick; keys bound to the game's actions; XInput controllers
 - The port's settings in the game's own menus (Options > PC SETTINGS, and in the pause menu), including borderless fullscreen
 - Room reverb, the game's own brightness and gamma ramp; auto-aim off by default; every movie can be skipped
@@ -25,7 +25,7 @@ The game is fully playable. Please report problems in the issue tracker and incl
 ## Requirements
 
 **For Windows:**
-- Windows 10 or 11. The program is 32-bit and runs on 64-bit Windows.
+- Windows 8, 8.1, 10 or 11 (tested on 10). The program is 32-bit and runs on 64-bit Windows. Windows 8.0 lacks the shader compiler (d3dcompiler_47.dll): install the DirectX End-User Runtime (June 2010) or update to 8.1.
 - A graphics card with Direct3D 9 (Shader Model 3). On old laptops with Intel graphics (HD 4400 class) play at 30 fps.
 - Nothing else needs installing: the C runtime is built in, and Direct3D 9, the shader compiler and XAudio2 ship with Windows.
 
@@ -134,7 +134,7 @@ Windows `.zip` archives extracted on Linux might generate files with literal bac
 
 ## Controls
 
-Keys and mouse buttons are bound to the game's own actions, not to controller buttons, and can be changed in PC SETTINGS > CONTROLS > KEY BINDINGS (two keys per action, saved to `black.ini`). Controllers work as well. Click the window to capture the mouse; Esc lets go of it (in play it also pauses), and play starting or resuming takes it again.
+Keys and mouse buttons are bound to the game's own actions, not to controller buttons, and can be changed in PC SETTINGS > CONTROLS > KEY BINDINGS (two keys per action, saved to `black.ini`). Controllers work as well. In play the mouse is captured (click the window if it is not); Esc lets go of it and pauses. In the menus the cursor stays free: hovering a row selects it, a click opens it or changes its value (on the game's ON / OFF rows, click the value you want), a right click goes back, and the wheel moves up and down.
 
 | Action | Default |
 |---|---|
@@ -152,6 +152,7 @@ Keys and mouse buttons are bound to the game's own actions, not to controller bu
 | Health pack | X |
 | Show objectives | Space |
 | Lean left / right (experimental) | V / B |
+| Show weapon (plays the game's own weapon inspection, as standing still for 20 s does) | T |
 | Pause | Esc |
 
 In menus the arrow keys move, Enter selects and Backspace goes back; Enter also passes PRESS START, skips movies and intro text, and closes hints. QUIT at the bottom of the main menu closes the game. 
@@ -162,11 +163,13 @@ The port's settings are in the game's menus: Options > PC SETTINGS on the main m
 
 | Page | Settings |
 |---|---|
-| VIDEO | render resolution, anti-aliasing, field of view, brightness, gamma, fullscreen |
-| DISPLAY | aspect ratio, frame rate (main menu only), filling geometry seams, effects at Xbox size |
-| TWEAKS | auto-aim, reload blur, lean angle, lean distance, weapon buffers (bigger weapon files for mods; from the next start) |
-| AUDIO AND MOVIES | room reverb, skipping any movie, language (PAL disc; from the next start) |
-| CONTROLS | mouse sensitivity, mouse inversion, key bindings |
+| VIDEO | render resolution (window size, or 480p as on the Xbox, 576p, 624p, 720p, 768p, 900p, 1080p, 1440p, 2160p; in fullscreen the display switches to that height when it has a mode of it in the desktop's shape), render scale (a slider: 50-200% of the window; moving it sets window size), anti-aliasing, field of view, brightness, gamma |
+| DISPLAY | fullscreen, aspect ratio, frame rate (main menu only), filling geometry seams, effects at Xbox size |
+| TWEAKS | auto-aim, reload blur, lean angle, lean distance, fast menus (menu animations twice as fast, at 60 fps), weapon buffers (bigger weapon files for mods; from the next start) |
+| AUDIO AND MOVIES | room reverb, skipping any movie, speakers (auto, stereo or 5.1 surround: the game's own surround mix, from the next start; auto picks 5.1 for a 5.1 / 7.1 device or headphones with Windows Sonic / Dolby Atmos), language (PAL disc; from the next start) |
+| CONTROLS | mouse sensitivity, mouse inversion, aim (toggle as the original, or hold), sprint (on: hold Left Shift to run faster forward; shooting stops it until Shift is pressed again; off as the original), key bindings |
+| (main menu) | CONTINUE LAST GAME: every checkpoint the game takes is kept in the save folder; after a restart this row starts that mission there (gone once the mission is complete or restarted) |
+| CHEATS | unlock all missions on easy, normal and hard (the save keeps your real progress), god mode, infinite ammo and grenades (yours only), damage to enemies (x2, x4, one-hit kill: your bullets; explosions and other damage enemies take are scaled whoever caused them) |
 
 `black.exe --help` lists the command-line options. They override `black.ini` for that run (e.g., `--fullscreen --resolution 1080 --fps 30 --fov 86`).
 
@@ -206,7 +209,7 @@ O jogo é totalmente jogável. Por favor, reporte problemas no rastreador de iss
 
 - Qualquer resolução de renderização (de 720p a 4K e além), anti-aliasing.
 - Widescreen 16:9 (o próprio modo widescreen nativo do jogo) ou 4:3, com campo de visão (FOV) ajustável.
-- 60 fps (padrão) ou os 30 fps originais.
+- 60 fps (padrão) ou os 30 fps originais; mais de 60 não é oferecido (o jogo avança um tempo fixo por quadro), e quando o PC não acompanha o jogo fica mais lento em vez de pular quadros (o log avisa).
 - Visão pelo mouse (Mouse look), com a arma balançando; teclas vinculadas às ações do jogo; suporte a controles XInput.
 - Configurações do port integradas aos próprios menus do jogo (Options > PC SETTINGS e no menu de pausa), incluindo tela cheia sem bordas (borderless fullscreen).
 - Reverberação de ambiente, rampa de brilho e gama do próprio jogo; mira automática (auto-aim) desativada por padrão; todas as cutscenes podem ser puladas.
@@ -215,7 +218,7 @@ O jogo é totalmente jogável. Por favor, reporte problemas no rastreador de iss
 ## Requisitos
 
 **Para Windows:**
-- Windows 10 ou 11. O programa é de 32 bits e roda no Windows de 64 bits.
+- Windows 8, 8.1, 10 ou 11 (testado no 10). O programa é de 32 bits e roda no Windows de 64 bits. O Windows 8.0 não tem o compilador de shaders (d3dcompiler_47.dll): instale o DirectX End-User Runtime (junho de 2010) ou atualize para o 8.1.
 - Uma placa de vídeo com Direct3D 9 (Shader Model 3).
 - Nenhuma instalação extra é necessária (o Direct3D 9 e XAudio2 já vêm com o Windows).
 
@@ -324,7 +327,7 @@ Como arquivos `.zip` criados no Windows geram nomes com barras invertidas litera
 
 As teclas e botões do mouse são vinculados diretamente às ações do jogo (não aos botões físicos do controle original) e podem ser alterados em **PC SETTINGS > CONTROLS > KEY BINDINGS**. Controles (gamepads) também funcionam nativamente. 
 
-Clique na janela para capturar o mouse; a tecla **Esc** libera o mouse.
+Em jogo o mouse fica capturado (clique na janela se não estiver); a tecla **Esc** libera o mouse e pausa. Nos menus o cursor fica livre: passar o cursor seleciona uma linha, o clique abre (nas páginas PC SETTINGS também muda o valor), o botão direito volta e a roda do mouse navega.
 
 | Ação | Padrão |
 |---|---|
@@ -342,6 +345,7 @@ Clique na janela para capturar o mouse; a tecla **Esc** libera o mouse.
 | Kit Médico | X |
 | Mostrar Objetivos | Espaço |
 | Inclinar à esquerda / direita (experimental) | V / B |
+| Mostrar a arma (a inspeção da própria arma do jogo) | T |
 | Pausar | Esc |
 
 ## Configurações
@@ -350,11 +354,12 @@ Os ajustes do port ficam dentro do menu do jogo: **Options > PC SETTINGS** e no 
 
 | Página | Configurações |
 |---|---|
-| VIDEO | Resolução, Anti-aliasing, FOV, Brilho, Gama, Tela Cheia |
-| DISPLAY | Proporção de tela, Taxa de Quadros, Preenchimento de costuras, Efeitos no tamanho do Xbox |
-| TWEAKS | Mira Automática, Desfoque ao recarregar, Ângulo e distância da inclinação, Buffers de armas (arquivos de armas maiores para mods; na próxima inicialização) |
-| AUDIO AND MOVIES | Reverberação de ambiente, Pular qualquer cutscene, Idioma (disco PAL; na próxima inicialização) |
-| CONTROLS | Sensibilidade do Mouse, Inversão do Mouse, Mapeamento de Teclas |
+| VIDEO | Resolução (tamanho da janela, ou 480p como no Xbox, 576p, 624p, 720p, 768p, 900p, 1080p, 1440p, 2160p; em tela cheia o monitor muda para essa altura quando tem um modo dela no formato da área de trabalho), Escala de renderização (controle deslizante: 50-200% da janela; mexer nele volta para tamanho da janela), Anti-aliasing, FOV, Brilho, Gama |
+| DISPLAY | Tela Cheia, Proporção de tela, Taxa de Quadros, Preenchimento de costuras, Efeitos no tamanho do Xbox |
+| TWEAKS | Mira Automática, Desfoque ao recarregar, Ângulo e distância da inclinação, Menus rápidos (animações dos menus 2x mais rápidas, a 60 fps), Buffers de armas (arquivos de armas maiores para mods; na próxima inicialização) |
+| AUDIO AND MOVIES | Reverberação de ambiente, Pular qualquer cutscene, Alto-falantes (automático, estéreo ou 5.1 surround: a mixagem surround do próprio jogo, na próxima inicialização; o automático escolhe 5.1 para um dispositivo 5.1 / 7.1 ou fones com Windows Sonic / Dolby Atmos), Idioma (disco PAL; na próxima inicialização) |
+| CONTROLS | Sensibilidade do Mouse, Inversão do Mouse, Mira (alternar como no original, ou segurar), Corrida (ligada: segure Shift esquerdo para correr mais rápido; atirar interrompe até apertar Shift de novo; desligada como no original), Mapeamento de Teclas |
+| CHEATS | Desbloquear todas as missões no fácil, normal e difícil (o save mantém o progresso real), Modo Deus, Munição e granadas infinitas (só as suas), Dano aos inimigos (x2, x4, morte com um tiro) |
 
 Você pode usar argumentos de linha de comando (ex: `black.exe --fullscreen --resolution 1080 --fps 30 --fov 86`).
 

@@ -72,16 +72,22 @@ struct Config {
     // scale most PC shooters use.
     float mouse_sens = 2.0f;
     bool mouse_invert = false;
+    // cheats (cheats.cpp; PC SETTINGS > CHEATS, --cheat NAME), all off by default
+    bool cheat_unlock = false; // every mission selectable (the profile keeps the real progress)
+    bool cheat_god = false;    // the player takes no damage
+    bool cheat_ammo = false;   // firing uses no ammo (no reloads)
+    int cheat_damage = 0;      // damage to enemies: 0 x1, 1 x2, 2 x4, 3 one-hit kill
+    bool aim_hold = false;     // aim while the aim button is held instead of toggling (input/mouselook.cpp; --hold-aim, PC SETTINGS)
     bool timer_vblank = false; // --timer-vblank: free-running 59.94 Hz vblank instead of following the display
     bool display_vblank = false; // --display-vblank (tests): follow the display even with --background
     bool effects_native = false; // the small effect buffers at their Xbox size (PC SETTINGS); default: render scale, smoothed
     bool seam_fill = true;     // fill hairline cracks between geometry pieces (PC SETTINGS, --no-seamfill)
     bool autoaim = false;      // the game's view pull toward targets, off by default (input/autoaim.cpp; --autoaim, PC SETTINGS)
+    bool sprint = false;       // the Sprint key runs 1.25x as fast (input/sprint.cpp; --sprint, PC SETTINGS)
     float lean_angle = 10.0f;  // tactical lean (input/lean.cpp): roll in degrees and eye shift in metres at full lean
     float lean_offset = 0.35f; // (--lean-angle, --lean-offset)
+    bool fast_menus = false;   // menu animations twice as fast at 60 fps (fe/menu_speed.cpp; --fast-menus, PC SETTINGS)
     bool reload_blur = true;   // the game's screen blur while reloading (reload_blur.cpp; --no-reload-blur, PC SETTINGS)
-    bool menu_mouse = true;    // point and click in the menus (fe/menu_mouse.cpp; --no-menu-mouse, black.ini menu_mouse)
-    bool key_prompts = true;   // hint text names the bound keys, not pad icons (fe/pages.cpp; --pad-prompts, key_prompts)
     float fov = 70.0f;         // horizontal field of view in play, degrees (fov.cpp; --fov, PC SETTINGS; the game's is 70)
     bool skip_movies = true;   // A / START skip any movie, also unseen ones (input/movies.cpp; --no-movie-skip, PC SETTINGS)
     bool known_build = false;  // the XBE is the address-table source build (NTSC-U)
@@ -99,6 +105,7 @@ struct Config {
     int widescreen_next = -1;
     bool reverb = true;        // mix the I3DL2 reverb send (--no-reverb to compare)
     float reverb_gain = 1.0f;  // --reverb-gain: overall reverb level
+    int speakers = 0;          // --speakers: 0 auto (5.1 on a device with 6+ channels), 2 stereo, 6 5.1; from the start
     bool background = false;   // --background (tests): window minimised without focus, audio muted
     std::wstring wav_path;     // --wav: record the mixer output (16-bit stereo 48 kHz)
     std::wstring rawvideo;     // --rawvideo: the shown picture as raw BGRX frames (from --shot-start, --clip-seconds)

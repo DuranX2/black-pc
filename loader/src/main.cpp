@@ -19,6 +19,15 @@
 #include "input/mouselook.h"
 #include "kernel/ktable.h"
 #include "reload_blur.h"
+#include "cheats.h"
+#include "checkpoints.h"
+#include "input/menu_mouse.h"
+#include "fe/menu_speed.h"
+#include "input/sprint.h"
+#include "fe/settings_autosave.h"
+#include "hud_widescreen.h"
+#include "d3d/compiler.h"
+#include "input/inspect.h"
 #include "kernel/xboxkrnl.h"
 #include "xbe.h"
 #include "xthread.h"
@@ -88,16 +97,19 @@ void usage()
            "                    en es de fr it ja ko zh (NTSC-U is English only)\n"
            "  --no-reverb       do not mix the room reverb\n"
            "  --reverb-gain K   room reverb level (default 1.0)\n"
+           "  --speakers M      auto (5.1 on a device with 6 or more channels), stereo or 5.1 (default auto)\n"
            "  --background      (tests) start minimised without focus, audio muted\n"
            "  --wav <file>      record the audio output as a WAV file\n"
            "  --rawvideo <file> record the picture as raw BGRX frames from --shot-start for --clip-seconds (default 4)\n"
            "  --mouse-sens K    mouse look sensitivity, K x 0.022 degrees per count (default 2.0)\n"
            "  --mouse-invert    mouse forward looks down\n"
+           "  --hold-aim        aim only while the aim button is held (default: press to toggle, as the original); --toggle-aim\n"
            "  --autoaim         the game's auto-aim (the view pulling toward enemies), off by default; --no-autoaim\n"
+           "  --sprint          run 1.25x as fast while the Sprint key (Left Shift) is held (default off; PC SETTINGS > CONTROLS); --no-sprint\n"
            "  --lean-angle D    tactical lean: view roll at full lean in degrees (default 10); --lean-offset M: eye shift (0.35; PC SETTINGS > TWEAKS)\n"
            "  --no-reload-blur  no screen blur while reloading (default: on, as the original); --reload-blur\n"
-           "  --no-menu-mouse   keyboard and controller only in the menus (default: point and click); --menu-mouse\n"
-           "  --pad-prompts     hints show the pad's button icons (default: the bound keys); --key-prompts\n"
+           "  --fast-menus      menu animations twice as fast (60 fps only; default off); --no-fast-menus\n"
+           "  --cheat NAME      unlock (all missions), god, ammo (no ammo used), x2, x4, onehit (damage to enemies)\n"
            "  --fov D           horizontal field of view in play, 50-120 degrees (default 70, the game's; PC SETTINGS > VIDEO)\n"
            "  --no-movie-skip   movies skip only as in the original (default: A / START skip every movie)\n"
            "  --no-pc-menus     no PC SETTINGS pages in the game's Options menu (built at start into cache\\menus\n"
@@ -183,6 +195,12 @@ bool parse_args()
         else if (a == L"--no-aa") { g_cfg.aa = false; settings_mark_cli("aa"); }
         else if (a == L"--no-seamfill") { g_cfg.seam_fill = false; settings_mark_cli("seamfill"); }
         else if (a == L"--rescale-at") { if (!next(g_cfg.rescale_at)) return false; }
+        else if (a == L"--speakers") {
+            settings_mark_cli("speakers");
+            std::wstring v;
+            if (!next(v)) return false;
+            g_cfg.speakers = v == L"5.1" ? 6 : v == L"stereo" ? 2 : 0;
+        }
         else if (a == L"--reverb-gain") {
             settings_mark_cli("reverb_gain");
             std::wstring v;
@@ -202,7 +220,7 @@ bool parse_args()
             settings_mark_cli("fps");
             std::wstring v;
             if (!next(v)) return false;
-            g_cfg.fps = _wtoi(v.c_str()) == 60 ? 60 : 30;
+            g_cfg.fps = fps_setting(_wtoi(v.c_str()));
         }
         else if (a == L"--language") {
             settings_mark_cli("language");
@@ -218,9 +236,14 @@ bool parse_args()
             g_cfg.mouse_sens = (float)_wtof(v.c_str());
             if (g_cfg.mouse_sens < 0.05f || g_cfg.mouse_sens > 50.0f) g_cfg.mouse_sens = 2.0f;
         } else if (a == L"--mouse-invert") { g_cfg.mouse_invert = true; settings_mark_cli("mouse_invert"); }
+        else if (a == L"--hold-aim") { g_cfg.aim_hold = true; settings_mark_cli("aim_hold"); }
+        else if (a == L"--toggle-aim") { g_cfg.aim_hold = false; settings_mark_cli("aim_hold"); }
         else if (a == L"--no-autoaim") { g_cfg.autoaim = false; settings_mark_cli("autoaim"); }
         else if (a == L"--autoaim") { g_cfg.autoaim = true; settings_mark_cli("autoaim"); }
-        else if (a == L"--lean-angle" || a == L"--lean-offset") {
+        else if (a == L"--sprint" || a == L"--no-sprint") {
+            g_cfg.sprint = a == L"--sprint";
+            settings_mark_cli("sprint");
+        } else if (a == L"--lean-angle" || a == L"--lean-offset") {
             std::wstring v;
             if (!next(v)) return false;
             float f = (float)_wtof(v.c_str());
@@ -229,10 +252,18 @@ bool parse_args()
             else g_cfg.lean_offset = std::clamp(f, -2.0f, 2.0f);
         } else if (a == L"--no-reload-blur") { g_cfg.reload_blur = false; settings_mark_cli("reloadblur"); }
         else if (a == L"--reload-blur") { g_cfg.reload_blur = true; settings_mark_cli("reloadblur"); }
-        else if (a == L"--no-menu-mouse") { g_cfg.menu_mouse = false; settings_mark_cli("menu_mouse"); }
-        else if (a == L"--menu-mouse") { g_cfg.menu_mouse = true; settings_mark_cli("menu_mouse"); }
-        else if (a == L"--pad-prompts") { g_cfg.key_prompts = false; settings_mark_cli("key_prompts"); }
-        else if (a == L"--key-prompts") { g_cfg.key_prompts = true; settings_mark_cli("key_prompts"); }
+        else if (a == L"--fast-menus" || a == L"--no-fast-menus") { g_cfg.fast_menus = a == L"--fast-menus"; settings_mark_cli("fast_menus"); }
+        else if (a == L"--cheat") {
+            std::wstring v;
+            if (!next(v)) return false;
+            if (v == L"unlock") { g_cfg.cheat_unlock = true; settings_mark_cli("cheat_unlock"); }
+            else if (v == L"god") { g_cfg.cheat_god = true; settings_mark_cli("cheat_god"); }
+            else if (v == L"ammo") { g_cfg.cheat_ammo = true; settings_mark_cli("cheat_ammo"); }
+            else if (v == L"x2" || v == L"x4" || v == L"onehit") {
+                g_cfg.cheat_damage = v == L"x2" ? 1 : v == L"x4" ? 2 : 3;
+                settings_mark_cli("cheat_damage");
+            } else fprintf(stderr, "unknown --cheat %ls\n", v.c_str());
+        }
         else if (a == L"--fov") {
             settings_mark_cli("fov");
             std::wstring v;
@@ -351,13 +382,18 @@ bool parse_args()
     return true;
 }
 
+// The create / hash / finish calls (Windows Vista and newer; BCryptHash in one call is Windows 10 only).
 std::string sha256_hex(const std::vector<uint8_t> &data)
 {
     BCRYPT_ALG_HANDLE alg = nullptr;
+    BCRYPT_HASH_HANDLE h = nullptr;
     uint8_t digest[32] = {};
     if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0) return "?";
-    BCryptHash(alg, nullptr, 0, (PUCHAR)data.data(), (ULONG)data.size(), digest, 32);
+    bool ok = BCryptCreateHash(alg, &h, nullptr, 0, nullptr, 0, 0) == 0 &&
+              BCryptHashData(h, (PUCHAR)data.data(), (ULONG)data.size(), 0) == 0 && BCryptFinishHash(h, digest, 32, 0) == 0;
+    if (h) BCryptDestroyHash(h);
     BCryptCloseAlgorithmProvider(alg, 0);
+    if (!ok) return "?";
     char hex[65];
     for (int i = 0; i < 32; i++) snprintf(hex + i * 2, 3, "%02x", digest[i]);
     return hex;
@@ -444,6 +480,7 @@ int run(void *reserve, unsigned reserve_size)
     logc("BLACK loader " BLACK_VERSION " (blackrt) - XBE %s, hdd %s, log %s%s%s", narrow(g_cfg.xbe_path).c_str(), narrow(g_cfg.hdd_dir).c_str(),
          narrow(g_cfg.log_path).c_str(), g_cfg.trace ? ", trace" : "", g_cfg.strict ? ", strict" : "");
     logf("address-space stub: reserve %p + 0x%x", reserve, reserve_size);
+    fps_setting_note();
 
     std::string err;
     if (!g_xbe.load(g_cfg.xbe_path, err)) {
@@ -468,6 +505,12 @@ int run(void *reserve, unsigned reserve_size)
         startup_error("This default.xbe is not one of the supported BLACK builds (its SHA-256 is " + hash +
                       "). This port supports the analyzed NTSC-U and PAL releases; --force tries another build without "
                       "build-specific hooks.");
+        return 1;
+    }
+
+    if (!xd3d::compiler_load()) { // Windows 8.1 and newer include it; Windows 8.0 does not (d3d/compiler.cpp)
+        startup_error("The Direct3D shader compiler (d3dcompiler_47.dll) is missing. Windows 8.1 and newer include it; on "
+                      "Windows 8, install the DirectX End-User Runtime (June 2010) from Microsoft, or update to Windows 8.1.");
         return 1;
     }
 
@@ -513,10 +556,18 @@ int run(void *reserve, unsigned reserve_size)
     if (supported_build) install_mouselook_patches();
     if (supported_build) install_autoaim_patch();
     if (supported_build) install_reload_blur_patch();
+    if (supported_build) install_cheats();
+    if (supported_build) install_checkpoints();
+    if (supported_build) install_menu_speed_patch();
     if (supported_build) install_lean_patch();
+    if (supported_build) install_sprint_patch();
+    if (supported_build) install_inspect_patch();
+    if (supported_build) install_settings_autosave_patch();
+    if (supported_build) install_hud_widescreen_patch();
     if (supported_build) install_fov_patch();
     if (supported_build) install_bigbuf_patch();
     if (supported_build) install_fe_calls();
+    menu_mouse::install();
     if (supported_build && g_cfg.pc_menus) { // the in-game PC SETTINGS pages, from the user's own front-end file
         std::wstring cache = g_cfg.port_dir + L"\\cache\\menus";
         if (fe_build_pages(host_full_path(g_cfg.game_dir), cache)) g_cfg.menu_cache = cache;

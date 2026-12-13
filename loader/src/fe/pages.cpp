@@ -24,8 +24,6 @@
 #include "common.h"
 #include "fe/apt.h"
 #include "fe/bind_list.h"
-#include "fe/menu_mouse.h"
-#include "input/bindings.h"
 #include "fe/pause_ui.h"
 #include "fe/pc_settings.h"
 #include "fe/vars.h"
@@ -34,6 +32,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <fstream>
+#include <set>
 #include <iterator>
 
 namespace {
@@ -285,12 +284,15 @@ void emit_heal(Asm &f, const std::string &row_var, const Classes &classes, const
     f.land(fine2);
 }
 
-void heal_update(Asm &a, const std::string &row_var, const Classes &classes, const std::string &tag)
+// after: more of the page's Update, after the game's own (the rows report for the mouse)
+void heal_update(Asm &a, const std::string &row_var, const Classes &classes, const std::string &tag,
+                 const std::function<void(Asm &)> &after = {})
 {
-    a.function2("Update", [row_var, classes, tag](Asm &f) {
+    a.function2("Update", [row_var, classes, tag, after](Asm &f) {
         emit_heal(f, row_var, classes, tag);
         call_function(f, "Update0");
         dbg_flush(f);
+        if (after) after(f);
     });
 }
 
@@ -361,6 +363,311 @@ void define_key_list(Asm &a)
                               at({"MyMenu", "MovedCursor"})});
         f.land(none);
     });
+}
+
+// Mouse in the port's pages (input/menu_mouse.cpp): every update the page reports where its rows are. The rows sit in
+// a container clip (Main.TextAnim on the main menu's pages, Main on the pause page); the container's transform to the
+// stage is composed up the _parent chain (stage x = A + S * local x, from each clip's _x / _xscale, _y / _yscale),
+// unrolled to eight levels. Row 0's position, the pitch to row 1, row 0's size (in the container) and which row has
+// the focus follow. Integers, positions x 64: FEPCMAx / FEPCMAy / FEPCMSx / FEPCMSy, FEPCMR0x / FEPCMR0y, FEPCMDy,
+// FEPCMW / FEPCMH, FEPCMFocus, FEPCMPage (the page id + 1), FEPCMSeq (+1 per update: the page is up).
+// bar(i): row i's slider bar and whether it sits in the row (the pause page) rather than in the container; the focused
+// row's bar x and width in the container go to FEPCMBx / FEPCMBw (x 64; 0 width: no bar)
+using BarOf = std::function<std::pair<Path, bool>(size_t)>;
+void emit_rows_report(Asm &f, const Path &container, int page_id, size_t nrows, const std::function<std::string(size_t)> &row_var,
+                      const std::function<Path(size_t)> &clip, const BarOf &bar = {})
+{
+    auto num = [](float v) { return [v](Asm &g) { g.push(Value::F(v)); }; };
+    for (const char *v : {"pcMAx", "pcMAy"}) f.push(Value::S(v)).push(Value::I(0)).set_var();
+    for (const char *v : {"pcMSx", "pcMSy"}) f.push(Value::S(v)).push(Value::I(1)).set_var();
+    f.push(Value::S("pcMNd"));
+    at(container)(f);
+    f.set_var();
+    std::vector<size_t> ends;
+    for (int level = 0; level < 8; level++) {
+        at({"pcMNd"})(f);
+        f.push(Value::U()).equals2();
+        ends.push_back(f.branch(0x9D));
+        for (int axis = 0; axis < 2; axis++) {
+            const char *pos = axis ? "_y" : "_x", *scale = axis ? "_yscale" : "_xscale";
+            std::string A = axis ? "pcMAy" : "pcMAx", Sv = axis ? "pcMSy" : "pcMSx";
+            f.push(Value::S(A)); // A = node.pos + A * node.scale / 100
+            at({"pcMNd", pos})(f);
+            at({A})(f);
+            at({"pcMNd", scale})(f);
+            f.op(0x0C).push(Value::I(100)).op(0x0D).add2().set_var();
+            f.push(Value::S(Sv)); // S = S * node.scale / 100
+            at({Sv})(f);
+            at({"pcMNd", scale})(f);
+            f.op(0x0C).push(Value::I(100)).op(0x0D).set_var();
+        }
+        f.push(Value::S("pcMNd"));
+        at({"pcMNd", "_parent"})(f);
+        f.set_var();
+    }
+    for (size_t b : ends) f.land(b);
+    auto x64 = [](const Push &v) { return [v](Asm &g) { v(g); g.push(Value::I(64)).op(0x0C); }; };
+    set(f, {"_global", "externObject"}, "FEPCMAx", x64(at({"pcMAx"})));
+    set(f, {"_global", "externObject"}, "FEPCMAy", x64(at({"pcMAy"})));
+    set(f, {"_global", "externObject"}, "FEPCMSx", x64(at({"pcMSx"})));
+    set(f, {"_global", "externObject"}, "FEPCMSy", x64(at({"pcMSy"})));
+    Path r0 = clip(0), r1 = clip(nrows > 1 ? 1 : 0);
+    auto member = [](Path p, const char *m) { p.push_back(m); return at(p); };
+    set(f, {"_global", "externObject"}, "FEPCMR0x", x64(member(r0, "_x")));
+    set(f, {"_global", "externObject"}, "FEPCMR0y", x64(member(r0, "_y")));
+    set(f, {"_global", "externObject"}, "FEPCMDy", x64([=](Asm &g) { member(r1, "_y")(g); member(r0, "_y")(g); g.op(0x0B); }));
+    set(f, {"_global", "externObject"}, "FEPCMW", x64(member(r0, "_width")));
+    set(f, {"_global", "externObject"}, "FEPCMH", x64(member(r0, "_height")));
+    f.push(Value::S("pcMFr")).push(Value::I(-1)).set_var();
+    for (size_t i = 0; i < nrows; i++) {
+        at({"MyMenu", "mFocusButton"})(f);
+        at({row_var(i)})(f);
+        f.equals2().logical_not();
+        size_t other = f.branch(0x9D);
+        f.push(Value::S("pcMFr")).push(Value::I((int)i)).set_var();
+        f.land(other);
+    }
+    set(f, {"_global", "externObject"}, "FEPCMFocus", at({"pcMFr"}));
+    set(f, {"_global", "externObject"}, "FEPCMBw", I(0));
+    if (bar)
+        for (size_t i = 0; i < nrows; i++) { // the focused row's bar
+            at({"pcMFr"})(f);
+            f.push(Value::I((int)i)).equals2().logical_not();
+            size_t other = f.branch(0x9D);
+            auto [b, in_row] = bar(i);
+            Path bx = b, bw = b, rx = clip(i);
+            bx.push_back("_x");
+            bw.push_back("_width");
+            rx.push_back("_x");
+            bool inside = in_row;
+            set(f, {"_global", "externObject"}, "FEPCMBx", [=](Asm &g) {
+                at(bx)(g);
+                if (inside) {
+                    at(rx)(g);
+                    g.add2();
+                }
+                g.push(Value::I(64)).op(0x0C);
+            });
+            set(f, {"_global", "externObject"}, "FEPCMBw", [=](Asm &g) { at(bw)(g); g.push(Value::I(64)).op(0x0C); });
+            f.land(other);
+        }
+    set(f, {"_global", "externObject"}, "FEPCMPage", I(page_id + 1));
+    set(f, {"_global", "externObject"}, "FEPCMSeq", [](Asm &g) { at({"_global", "externObject", "FEPCMSeq"})(g); g.push(Value::I(1)).add2(); });
+    (void)num;
+}
+
+// The game's own pages (input/menu_mouse.cpp): their rows are their BkMenuList's buttons, linked by buttonDown /
+// buttonUp. The port gives the cursor in stage units x 4 (FEPCMouseX / FEPCMouseY; the front end's value table has
+// too few free slots for a report per row), and every update the page walks the ring from the focused button, down
+// (offsets 0..7) and, unless the walk came back round, up (-1..-7), testing each button's clip: its _x / _y through its
+// parent's transform (the first row's parent gives it for all), within 0.65 x its height above or below, from 10 left
+// of it to 345 (or its _width) right. FEPCGHit = the first offset hit, written only on a hit (pages in the background
+// report too: the port clears it after reading); with it FEPCGRx (the cursor's x from the row's left) and FEPCGKind
+// (1: the button has an mChoiceList, a row left / right change; 2: on a slider's bar, its list's mMovieClip, with
+// FEPCGBw its width and FEPCGVal its value 0..1000); FEPCGSeq counts the updates.
+// Pages without MyMenu report nothing.
+void emit_ring_report(Asm &f)
+{
+    at({"MyMenu", "mFocusButton"})(f);
+    f.push(Value::U()).equals2();
+    size_t none = f.branch(0x9D);
+    for (int axis = 0; axis < 2; axis++) { // the cursor, in stage units
+        f.push(Value::S(axis ? "pcGmy" : "pcGmx"));
+        at({"_global", "externObject", axis ? "FEPCMouseY" : "FEPCMouseX"})(f);
+        f.push(Value::I(4)).op(0x0D).set_var();
+    }
+    // the parent's transform (as emit_rows_report)
+    for (const char *v : {"pcMAx", "pcMAy"}) f.push(Value::S(v)).push(Value::I(0)).set_var();
+    for (const char *v : {"pcMSx", "pcMSy"}) f.push(Value::S(v)).push(Value::I(1)).set_var();
+    f.push(Value::S("pcMNd"));
+    at({"MyMenu", "mFocusButton", "movieClip", "_parent"})(f);
+    f.set_var();
+    std::vector<size_t> ends;
+    for (int level = 0; level < 8; level++) {
+        at({"pcMNd"})(f);
+        f.push(Value::U()).equals2();
+        ends.push_back(f.branch(0x9D));
+        for (int axis = 0; axis < 2; axis++) {
+            const char *pos = axis ? "_y" : "_x", *scale = axis ? "_yscale" : "_xscale";
+            std::string A = axis ? "pcMAy" : "pcMAx", Sv = axis ? "pcMSy" : "pcMSx";
+            f.push(Value::S(A));
+            at({"pcMNd", pos})(f);
+            at({A})(f);
+            at({"pcMNd", scale})(f);
+            f.op(0x0C).push(Value::I(100)).op(0x0D).add2().set_var();
+            f.push(Value::S(Sv));
+            at({Sv})(f);
+            at({"pcMNd", scale})(f);
+            f.op(0x0C).push(Value::I(100)).op(0x0D).set_var();
+        }
+        f.push(Value::S("pcMNd"));
+        at({"pcMNd", "_parent"})(f);
+        f.set_var();
+    }
+    for (size_t b : ends) f.land(b);
+    // one row at ring offset d: a hit sets FEPCGHit and ends the walk
+    std::vector<size_t> hits;
+    auto row = [&hits](Asm &g, int d) {
+        auto calc = [&g](const char *var, const char *A, const char *member, const char *Sv) {
+            g.push(Value::S(var));
+            at({A})(g);
+            at({"pcGb", "movieClip", member})(g);
+            at({Sv})(g);
+            g.op(0x0C).add2().set_var();
+        };
+        std::vector<size_t> miss;
+        // a slider (its list has a bar clip, mMovieClip, registered at its top): the bar is a hit too
+        g.push(Value::S("pcGs"));
+        at({"pcGb", "mChoiceList", "mMovieClip"})(g);
+        g.set_var();
+        at({"pcGs"})(g);
+        g.push(Value::U()).equals2();
+        size_t no_bar = g.branch(0x9D);
+        auto sv = [&g](const char *var, const char *A, const char *member, const char *Sv) {
+            g.push(Value::S(var));
+            if (A) at({A})(g);
+            at({"pcGs", member})(g);
+            at({Sv})(g);
+            g.op(0x0C);
+            if (A) g.add2();
+            g.set_var();
+        };
+        sv("pcGsy", "pcMAy", "_y", "pcMSy");
+        sv("pcGsh", nullptr, "_height", "pcMSy");
+        sv("pcGsx", "pcMAx", "_x", "pcMSx");
+        sv("pcGsw", nullptr, "_width", "pcMSx");
+        auto lt = [&g](const Push &a, const Push &b) { a(g); b(g); g.op(0x48); };
+        auto plus = [](const char *a, const char *b, float k) {
+            return [=](Asm &h) { at({a})(h); if (b) { at({b})(h); h.push(Value::F(k)).op(0x0C).add2(); } else h.push(Value::F(k)).add2(); };
+        };
+        std::vector<size_t> bar_miss;
+        auto need = [&](const Push &a, const Push &b) {
+            lt(a, b);
+            g.logical_not();
+            bar_miss.push_back(g.branch(0x9D));
+        };
+        need(plus("pcGsy", nullptr, -3), at({"pcGmy"}));       // below its top
+        need(at({"pcGmy"}), plus("pcGsy", "pcGsh", 1.0f));     // above its bottom
+        need(plus("pcGsx", nullptr, -10), at({"pcGmx"}));
+        need(at({"pcGmx"}), plus("pcGsx", "pcGsw", 1.0f));
+        set(g, {"_global", "externObject"}, "FEPCGHit", I(d));
+        set(g, {"_global", "externObject"}, "FEPCGKind", I(2));
+        set(g, {"_global", "externObject"}, "FEPCGRx", [](Asm &h) { at({"pcGmx"})(h); at({"pcGsx"})(h); h.op(0x0B); });
+        set(g, {"_global", "externObject"}, "FEPCGBw", at({"pcGsw"}));
+        set(g, {"_global", "externObject"}, "FEPCGVal", [](Asm &h) { // the value 0..1000 (mValue of mMax, the minimum 0)
+            at({"pcGb", "mChoiceList", "mValue"})(h);
+            h.push(Value::I(1000)).op(0x0C);
+            at({"pcGb", "mChoiceList", "mMax"})(h);
+            h.op(0x0D);
+        });
+        hits.push_back(g.branch(0x99));
+        for (size_t m : bar_miss) g.land(m);
+        g.land(no_bar);
+        calc("pcGy", "pcMAy", "_y", "pcMSy");
+        calc("pcGx", "pcMAx", "_x", "pcMSx");
+        g.push(Value::S("pcGh"));
+        at({"pcGb", "movieClip", "_height"})(g);
+        at({"pcMSy"})(g);
+        g.op(0x0C).push(Value::F(0.65f)).op(0x0C).set_var();
+        auto less = [&g](const Push &a, const Push &b) { a(g); b(g); g.op(0x48); }; // a < b on the stack
+        auto sub = [](const char *a, const char *b) { return [=](Asm &h) { at({a})(h); at({b})(h); h.op(0x0B); }; };
+        auto require = [&](const Push &a, const Push &b) {
+            less(a, b);
+            g.logical_not();
+            miss.push_back(g.branch(0x9D));
+        };
+        require(sub("pcGy", "pcGmy"), at({"pcGh"}));
+        require(sub("pcGmy", "pcGy"), at({"pcGh"}));
+        require([](Asm &h) { at({"pcGx"})(h); h.push(Value::I(10)).op(0x0B); }, at({"pcGmx"}));
+        less(at({"pcGmx"}), [](Asm &h) { at({"pcGx"})(h); h.push(Value::I(345)); at({"pcMSx"})(h); h.op(0x0C).add2(); });
+        size_t inside = g.branch(0x9D);
+        require(at({"pcGmx"}), [](Asm &h) { at({"pcGx"})(h); at({"pcGb", "movieClip", "_width"})(h); at({"pcMSx"})(h); h.op(0x0C).add2(); });
+        g.land(inside);
+        set(g, {"_global", "externObject"}, "FEPCGHit", I(d));
+        set(g, {"_global", "externObject"}, "FEPCGRx", [](Asm &h) { // where along the row (stage units)
+            at({"pcGmx"})(h);
+            at({"pcGx"})(h);
+            h.op(0x0B);
+        });
+        set(g, {"_global", "externObject"}, "FEPCGKind", I(0)); // 1: a choice row (left / right change it); a number,
+        at({"pcGb", "mChoiceList"})(g);                          // not a boolean: the value is an int
+        g.push(Value::U()).equals2();
+        size_t plain = g.branch(0x9D);
+        set(g, {"_global", "externObject"}, "FEPCGKind", I(1));
+        g.land(plain);
+        hits.push_back(g.branch(0x99));
+        for (size_t m : miss) g.land(m);
+    };
+    // down from the focus
+    f.push(Value::S("pcGb"));
+    at({"MyMenu", "mFocusButton"})(f);
+    f.set_var();
+    f.push(Value::S("pcGr")).push(Value::I(0)).set_var(); // came back round
+    std::vector<size_t> down_end;
+    for (int d = 0; d < 8; d++) {
+        at({"pcGb"})(f);
+        f.push(Value::U()).equals2();
+        down_end.push_back(f.branch(0x9D));
+        if (d > 0) {
+            at({"pcGb"})(f);
+            at({"MyMenu", "mFocusButton"})(f);
+            f.equals2();
+            size_t other = f.branch(0x9D); // round again: stop, no up walk
+            size_t skip = f.branch(0x99);
+            f.land(other);
+            f.push(Value::S("pcGr")).push(Value::I(1)).set_var();
+            down_end.push_back(f.branch(0x99));
+            f.land(skip);
+        }
+        row(f, d);
+        f.push(Value::S("pcGb"));
+        at({"pcGb", "buttonDown"})(f);
+        f.set_var();
+    }
+    for (size_t b : down_end) f.land(b);
+    // up from the focus, when the ring did not come round
+    at({"pcGr"})(f);
+    size_t no_up = f.branch(0x9D);
+    f.push(Value::S("pcGb"));
+    at({"MyMenu", "mFocusButton", "buttonUp"})(f);
+    f.set_var();
+    std::vector<size_t> up_end;
+    for (int d = 1; d < 8; d++) {
+        at({"pcGb"})(f);
+        f.push(Value::U()).equals2();
+        up_end.push_back(f.branch(0x9D));
+        at({"pcGb"})(f);
+        at({"MyMenu", "mFocusButton"})(f);
+        f.equals2();
+        up_end.push_back(f.branch(0x9D));
+        row(f, -d);
+        f.push(Value::S("pcGb"));
+        at({"pcGb", "buttonUp"})(f);
+        f.set_var();
+    }
+    for (size_t b : up_end) f.land(b);
+    f.land(no_up);
+    for (size_t b : hits) f.land(b);
+    set(f, {"_global", "externObject"}, "FEPCGSeq", [](Asm &g) { at({"_global", "externObject", "FEPCGSeq"})(g); g.push(Value::I(1)).add2(); });
+    f.land(none);
+}
+
+// a game page the port does not otherwise change: its Update gets the ring report after it (pages without an Update
+// are left as they are)
+bool add_ring_report(Movie &mv)
+{
+    try {
+        mv.rename_function(mv.main_script(), "Update", "Update0");
+    } catch (const std::exception &) {
+        return false;
+    }
+    Asm a(mv);
+    a.function2("Update", [](Asm &f) {
+        call_function(f, "Update0");
+        emit_ring_report(f);
+    });
+    mv.append_control(mv.main, 0, mv.do_action(a.finish()));
+    return true;
 }
 
 // PagePrepare / PageRelease / PageDestruct for a page of rows Main...<clip prefix><i> (bar: the slider's clip)
@@ -444,6 +751,7 @@ void page_script(Movie &mv, const PageScript &p)
     a.function2("Update", [&](Asm &f) {
         emit_heal(f, row_var(0), classes, std::to_string(p.page_id));
         call_function(f, "Update0");
+        emit_rows_report(f, {"Main", "TextAnim"}, p.page_id, k, row_var, p.clip, [&p](size_t i) { return std::make_pair(p.bar(i), false); });
         if (debug) { // tests: each input reports the page's state (PCDebug in black.log)
             at({"_global", "externObject", "FEInputId"})(f);
             f.logical_not();
@@ -479,19 +787,19 @@ void page_script(Movie &mv, const PageScript &p)
 // frame (a Move with a colour transform) with a flash bar. The copy: depth 2, dy lower, named `name`, revealed 3
 // frames after the bottom row with its own bar at new_bar_depth.
 void add_menu_row(Movie &mv, uint32_t textanim, const std::string &label, const std::string &name, float dy, int reveal,
-                  uint32_t bar_depth, uint32_t new_bar_depth)
+                  uint32_t bar_depth, uint32_t new_bar_depth, uint32_t text_depth)
 {
     int t = mv.add_character(mv.clone_text(mv.character(5), label, label));
     int s6 = mv.add_character(mv.clone_sprite(mv.character(6), {{5, t}}));
     int s7 = mv.add_character(mv.clone_sprite(mv.character(7), {{6, s6}}));
     Bytes row = body(mv, mv.find_place(textanim, 0, 1));
-    wr(row, 8, 2);
+    wr(row, 8, text_depth);
     wr(row, 12, (uint32_t)s7);
     wrf(row, 36, rdf(row, 36) + dy);
     wr(row, 52, mv.cstring(name));
     mv.append_control(textanim, 0, mv.alloc(row.data(), 64));
     Bytes show = body(mv, mv.find_place(textanim, reveal, 1, 1));
-    wr(show, 8, 2);
+    wr(show, 8, text_depth);
     mv.append_control(textanim, reveal + 3, mv.alloc(show.data(), 64));
     Bytes bar = body(mv, mv.find_place(textanim, reveal, bar_depth));
     wr(bar, 8, new_bar_depth);
@@ -499,16 +807,28 @@ void add_menu_row(Movie &mv, uint32_t textanim, const std::string &label, const 
     mv.append_control(textanim, reveal + 3, mv.alloc(bar.data(), 64));
 }
 
+// the first depth from `from` up that no PlaceObject in any frame of the sprite uses
+uint32_t free_depth(const Movie &mv, uint32_t sprite, uint32_t from)
+{
+    std::set<uint32_t> used;
+    uint32_t frames = rd(mv.apt, sprite + 8);
+    for (uint32_t f = 0; f < frames; f++)
+        for (uint32_t c : mv.controls(sprite, (int)f))
+            if (rd(mv.apt, c) == 3) used.insert(rd(mv.apt, c + 8));
+    while (used.count(from)) from++;
+    return from;
+}
+
 void options_row(Movie &mv)
 {
-    add_menu_row(mv, mv.character(27), "PC SETTINGS", "PCSettings_Text", 25.9f, 55, 21, 22); // below the Profile row
+    add_menu_row(mv, mv.character(27), "PC SETTINGS", "PCSettings_Text", 25.9f, 55, 21, 22, 2); // below the Profile row
 
     uint32_t script = mv.main_script();
     for (const char *f : {"PagePrepare", "PageRelease", "PageDestruct", "Update"}) mv.rename_function(script, f, std::string(f) + "0");
     Classes classes = own_classes_prepare(mv);
     Asm a(mv);
     own_classes_script(a, classes, "opt");
-    heal_update(a, "pcButton", classes, "opt");
+    heal_update(a, "pcButton", classes, "opt", emit_ring_report);
     a.push(Value::S("pcButton")).define_local2();
     a.function2("PagePrepare", [](Asm &f) {
         call_function(f, "PagePrepare0");
@@ -533,21 +853,27 @@ void options_row(Movie &mv)
 
 // The main menu (blacktitlemenu: CONTINUE MISSION / OPTIONS / OPERATOR PROFILE; blacktitlemenu2 with a new profile:
 // START MISSION / OPTIONS) gets QUIT at the bottom, in the up / down ring between the last and the first button; it
-// asks the port to close the game (PCQuit, like closing the window).
+// asks the port to close the game (PCQuit, like closing the window). CONTINUE LAST GAME goes above the first row
+// (rows above the bottom one; checkpoints.cpp): while a checkpoint is kept (externObject.FEPCHasCheckpoint) it is in the
+// ring between QUIT and the first button and starts that mission there (PCContinue); otherwise it is hidden.
 void main_menu_quit(Movie &mv, int textanim, float dy, int reveal, uint32_t bar_depth, uint32_t new_bar_depth,
-                    const char *last, const char *first)
+                    const char *last, const char *first, int rows)
 {
-    add_menu_row(mv, mv.character(textanim), "QUIT", "Quit_Text", dy, reveal, bar_depth, new_bar_depth);
+    add_menu_row(mv, mv.character(textanim), "QUIT", "Quit_Text", dy, reveal, bar_depth, new_bar_depth, 2);
+    add_menu_row(mv, mv.character(textanim), "CONTINUE LAST GAME", "LastGame_Text", -dy * rows, reveal, bar_depth,
+                 free_depth(mv, mv.character(textanim), new_bar_depth + 1), free_depth(mv, mv.character(textanim), 3));
     uint32_t script = mv.main_script();
     for (const char *f : {"PagePrepare", "PageRelease", "PageDestruct", "Update"}) mv.rename_function(script, f, std::string(f) + "0");
     Classes classes = own_classes_prepare(mv);
     Asm a(mv);
     own_classes_script(a, classes, "main");
-    heal_update(a, "quitButton", classes, "main");
+    heal_update(a, "quitButton", classes, "main", emit_ring_report);
     a.push(Value::S("quitButton")).define_local2();
+    a.push(Value::S("lastButton")).define_local2();
     a.function2("PagePrepare", [last, first](Asm &f) {
         call_function(f, "PagePrepare0");
         make(f, "quitButton", "BkMenuButton", {at({"Main", "TextAnim", "Quit_Text"})});
+        make(f, "lastButton", "BkMenuButton", {at({"Main", "TextAnim", "LastGame_Text"})});
         set(f, {last}, "buttonDown", at({"quitButton"}));
         set(f, {"quitButton"}, "buttonUp", at({last}));
         set(f, {"quitButton"}, "buttonDown", at({first}));
@@ -555,15 +881,30 @@ void main_menu_quit(Movie &mv, int textanim, float dy, int reveal, uint32_t bar_
         set(f, {"quitButton"}, "actionSelectFunction", [](Asm &g) {
             g.function2("", [](Asm &h) { trigger(h, "PCQuit", {}); });
         });
+        set(f, {"lastButton"}, "actionSelectFunction", [](Asm &g) {
+            g.function2("", [](Asm &h) { trigger(h, "PCContinue", {}); });
+        });
+        at({"_global", "externObject", "FEPCHasCheckpoint"})(f);
+        size_t kept = f.branch(0x9D);
+        set(f, {"Main", "TextAnim", "LastGame_Text"}, "_visible", [](Asm &g) { g.push(Value::I(0)); });
+        size_t done = f.branch(0x99);
+        f.land(kept); // QUIT -> CONTINUE LAST GAME -> the first row
+        set(f, {"quitButton"}, "buttonDown", at({"lastButton"}));
+        set(f, {"lastButton"}, "buttonUp", at({"quitButton"}));
+        set(f, {"lastButton"}, "buttonDown", at({first}));
+        set(f, {first}, "buttonUp", at({"lastButton"}));
+        f.land(done);
         f.push_true().ret();
     });
     a.function2("PageRelease", [](Asm &f) {
         call_function(f, "PageRelease0");
         call(f, {"quitButton"}, "Release");
+        call(f, {"lastButton"}, "Release");
     });
     a.function2("PageDestruct", [](Asm &f) {
         call_function(f, "PageDestruct0");
         f.push(Value::S("quitButton")).delete2().pop();
+        f.push(Value::S("lastButton")).delete2().pop();
     });
     mv.append_control(mv.main, 0, mv.do_action(a.finish()));
 }
@@ -571,27 +912,39 @@ void main_menu_quit(Movie &mv, int textanim, float dy, int reveal, uint32_t bar_
 void pc_menu(Movie &mv)
 {
     const auto &groups = pcset::groups();
-    if (groups.size() != 5) throw Error("the PC SETTINGS menu has five rows");
+    if (groups.size() != 6) throw Error("the PC SETTINGS menu has six rows");
     literal(mv, mv.character(18), "PC SETTINGS");
     const int texts[4] = {14, 11, 8, 5}; // rows top to bottom: ControllerSetup, SoundSetup, PictureSetup, Playerprofile
     for (int i = 0; i < 4; i++) literal(mv, mv.character(texts[i]), groups[i].title);
-    add_menu_row(mv, mv.character(27), groups[4].title, "PCGroup5_Text", 25.9f, 55, 21, 22); // the fifth, as in Options
+    // the fifth and sixth below the Options rows, as PC SETTINGS in Options (each at depths no frame uses yet)
+    for (int i = 4; i < 6; i++)
+        add_menu_row(mv, mv.character(27), groups[i].title, "PCGroup" + std::to_string(i + 1) + "_Text", 25.9f * (i - 3), 55, 21,
+                     free_depth(mv, mv.character(27), 22), free_depth(mv, mv.character(27), 2));
     uint32_t script = mv.main_script();
     for (const char *f : {"PagePrepare", "PageRelease", "PageDestruct", "Update"}) mv.rename_function(script, f, std::string(f) + "0");
     Classes classes = own_classes_prepare(mv);
     Asm a(mv);
     own_classes_script(a, classes, "pcs");
-    heal_update(a, "group5Button", classes, "pcs");
+    // the mouse: the six rows top to bottom are the buttons below; each button keeps its row's clip in movieClip
+    heal_update(a, "group5Button", classes, "pcs", [](Asm &f) {
+        static const char *const kButtons[6] = {"controllerButton", "soundButton", "pictureButton", "Playerprofile", "group5Button",
+                                                "group6Button"};
+        emit_rows_report(f, {"Main", "TextAnim"}, pcset::kRootPage, 6, [](size_t i) { return std::string(kButtons[i]); },
+                         [](size_t i) { return Path{kButtons[i], "movieClip"}; });
+    });
     a.push(Value::S("group5Button")).define_local2();
     a.function2("PagePrepare", [&groups](Asm &f) {
         call_function(f, "PagePrepare0");
         make(f, "group5Button", "BkMenuButton", {at({"Main", "TextAnim", "PCGroup5_Text"})});
+        make(f, "group6Button", "BkMenuButton", {at({"Main", "TextAnim", "PCGroup6_Text"})});
         set(f, {"Playerprofile"}, "buttonDown", at({"group5Button"}));
         set(f, {"group5Button"}, "buttonUp", at({"Playerprofile"}));
-        set(f, {"group5Button"}, "buttonDown", at({"controllerButton"}));
-        set(f, {"controllerButton"}, "buttonUp", at({"group5Button"}));
-        const char *buttons[5] = {"controllerButton", "soundButton", "pictureButton", "Playerprofile", "group5Button"};
-        for (int i = 0; i < 5; i++) set(f, {buttons[i]}, "actionSelectPage", S(groups[i].page));
+        set(f, {"group5Button"}, "buttonDown", at({"group6Button"}));
+        set(f, {"group6Button"}, "buttonUp", at({"group5Button"}));
+        set(f, {"group6Button"}, "buttonDown", at({"controllerButton"}));
+        set(f, {"controllerButton"}, "buttonUp", at({"group6Button"}));
+        const char *buttons[6] = {"controllerButton", "soundButton", "pictureButton", "Playerprofile", "group5Button", "group6Button"};
+        for (int i = 0; i < 6; i++) set(f, {buttons[i]}, "actionSelectPage", S(groups[i].page));
         call(f, {"MyMenu"}, "SetFunctionBack"); // no argument: not Options' own back (save and leave)
         call(f, {"MyMenu"}, "SetPageBack", {S("OptionsMenuXbox")});
         f.push_true().ret();
@@ -599,10 +952,12 @@ void pc_menu(Movie &mv)
     a.function2("PageRelease", [](Asm &f) {
         call_function(f, "PageRelease0");
         call(f, {"group5Button"}, "Release");
+        call(f, {"group6Button"}, "Release");
     });
     a.function2("PageDestruct", [](Asm &f) {
         call_function(f, "PageDestruct0");
         f.push(Value::S("group5Button")).delete2().pop();
+        f.push(Value::S("group6Button")).delete2().pop();
     });
     mv.append_control(mv.main, 0, mv.do_action(a.finish()));
 }
@@ -772,7 +1127,7 @@ void pause_row(Movie &mv)
     Classes classes = own_classes_prepare(mv);
     Asm a(mv);
     own_classes_script(a, classes, "pause");
-    heal_update(a, "pcButton", classes, "pause");
+    heal_update(a, "pcButton", classes, "pause", emit_ring_report);
     a.push(Value::S("pcButton")).define_local2();
     a.function2("PagePrepare", [](Asm &f) {
         call_function(f, "PagePrepare0");
@@ -918,6 +1273,11 @@ void pause_page(Movie &mv)
         emit_heal(f, row_var(0), classes, "pp");
         call_function(f, "Update0");
         dbg_flush(f);
+        emit_rows_report(f, {"Main"}, pauseui::kPageId, kRows, row_var, clip, [&clip](size_t i) {
+            Path b = clip(i);
+            b.push_back("Bar");
+            return std::make_pair(b, true);
+        });
         at({"_global", "externObject", "FEPCLayout"})(f); // a new screen: rows shown, linked, focused
         at({"pcLayout"})(f);
         f.equals2();
@@ -979,27 +1339,6 @@ bool write_file(const std::wstring &path, const Bytes &data)
     return (bool)f;
 }
 
-// The menu mouse (fe/menu_mouse.cpp) on every page of a container that has a menu; a page it cannot change keeps
-// its keys and pad only.
-void add_menu_mouse(Container &c, const wchar_t *file)
-{
-    if (!g_cfg.menu_mouse) return;
-    int patched = 0;
-    for (const std::string &name : c.order) {
-        Bytes &data = c.movies[name];
-        if (!menu_mouse_wanted(data.data(), data.size())) continue;
-        try {
-            Movie mv(data);
-            menu_mouse_patch(mv);
-            data = mv.build();
-            patched++;
-        } catch (const std::exception &e) {
-            logf("fe: menu mouse: %s %s left as it is (%s)", narrow(file).c_str(), name.c_str(), e.what());
-        }
-    }
-    logf("fe: menu mouse: %d pages in %s", patched, narrow(file).c_str());
-}
-
 // one container: read it, let edit() change it, keep the result; false (logged) if it does not fit
 bool rebuild(const std::wstring &game_dir, const wchar_t *file, const std::function<void(Container &)> &edit, Bytes &out)
 {
@@ -1013,7 +1352,6 @@ bool rebuild(const std::wstring &game_dir, const wchar_t *file, const std::funct
         Container c;
         c.parse(in);
         edit(c);
-        add_menu_mouse(c, file);
         out = c.build();
         return true;
     } catch (const std::exception &e) {
@@ -1049,40 +1387,6 @@ std::vector<Replacement> text_replacements()
     return {std::begin(kEnglish), std::end(kEnglish)};
 }
 
-// Key prompts: the game's hint text names buttons with characters its fonts draw as pad icons. U+F000 + n (UTF-8
-// EF 80 80+n) is "the button bound to action n" (n = the binding-table index: F009 fire, F00B reload, F00C crouch,
-// F00E / F00F weapon up / down, F010 aim, F01B grenade, F01E firing mode, F01F suppressor, F020 melee, F021 health
-// pack); these become the first key bound to that action, in parentheses ("(R) to reload your weapon"; the HUD
-// font has parentheses, the game's text never uses square brackets). An action with no key keeps its icon.
-// Exceptions: the hint "... to continue" (key 0xD06FD1C1) is closed with Enter in the port, not the reload key; and
-// "press ²" (U+00B2, the A button) in the menus' prompts is Enter. The cheat-code sequences ("PRESS ▲ :") and the
-// lone icon strings stay pad buttons. black.ini key_prompts = 0 (--pad-prompts) keeps every icon.
-std::string key_prompts(uint32_t key, const std::string &s)
-{
-    if (!g_cfg.key_prompts) return s;
-    std::string t;
-    for (size_t i = 0; i < s.size(); i++) {
-        unsigned char c = (unsigned char)s[i];
-        if (c == 0xEF && i + 2 < s.size() && (unsigned char)s[i + 1] == 0x80 && ((unsigned char)s[i + 2] & 0xC0) == 0x80) {
-            int action = (unsigned char)s[i + 2] - 0x80;
-            std::string name = key == 0xD06FD1C1 ? "ENTER" : bindings::prompt_name(action);
-            if (!name.empty()) {
-                t += "(" + name + ")";
-                i += 2;
-                continue;
-            }
-        }
-        bool cheat = s.size() > 2 && s.compare(s.size() - 2, 2, " :") == 0;
-        if (c == 0xC2 && i + 1 < s.size() && (unsigned char)s[i + 1] == 0xB2 && s.size() > 2 && !cheat) {
-            t += "(ENTER)";
-            i += 1;
-            continue;
-        }
-        t += (char)c;
-    }
-    return t;
-}
-
 // The game's text (language\strings\MainXX.bin: a magic word, a word, the count n, the table offset 16; n offsets,
 // ascending; each entry a 4-byte key (entries sorted by key) and a NUL-terminated string, padded to 4 bytes except the
 // last): the file the resolved language makes the game read, patched so its messages name a PC. Keys and order stay;
@@ -1100,7 +1404,7 @@ bool patch_strings(const std::wstring &game_dir, const std::wstring &out_root)
         uint32_t n = rd(in, 8), table = rd(in, 12);
         if (table != 16 || table + 4ull * n > in.size()) throw Error("no string table");
         Bytes out(in.begin(), in.begin() + table + 4 * n);
-        int changed = 0, prompts = 0;
+        int changed = 0;
         for (uint32_t i = 0; i < n; i++) {
             uint32_t at = rd(in, table + 4 * i), end = i + 1 < n ? rd(in, table + 4 * (i + 1)) : (uint32_t)in.size();
             if (at + 4 > end || end > in.size()) throw Error("an entry out of order");
@@ -1109,9 +1413,6 @@ bool patch_strings(const std::wstring &game_dir, const std::wstring &out_root)
                 for (size_t p = t.find(r.from); p != std::string::npos; p = t.find(r.from, p + strlen(r.to)))
                     t.replace(p, strlen(r.from), r.to);
             changed += t != s;
-            std::string keyed = key_prompts(rd(in, at), t);
-            prompts += keyed != t;
-            t = keyed;
             wr(out, table + 4 * i, (uint32_t)out.size());
             out.insert(out.end(), in.begin() + at, in.begin() + at + 4);
             out.insert(out.end(), t.begin(), t.end());
@@ -1119,14 +1420,36 @@ bool patch_strings(const std::wstring &game_dir, const std::wstring &out_root)
             while (i + 1 < n && out.size() % 4) out.push_back(0);
         }
         if (!write_file(out_root + rel, out)) return false;
-        logf("fe: game text (%s): %d strings name the PC instead of the Xbox, %d button prompts show keys",
-             language_name().c_str(), changed, prompts);
+        logf("fe: game text (%s): %d strings name the PC instead of the Xbox", language_name().c_str(), changed);
         return true;
     } catch (const std::exception &e) {
         logf("fe: %s is not laid out as expected (%s)", narrow(game_dir + rel).c_str(), e.what());
         DeleteFileW((out_root + rel).c_str());
         return false;
     }
+}
+
+// the ring report in every page of a container but the ones the port already changed (skip)
+void ring_reports(Container &c, const std::set<std::string> &skip, const char *file)
+{
+    int n = 0;
+    std::string with, without;
+    for (auto &[name, data] : c.movies) {
+        if (skip.count(name)) continue;
+        try {
+            Movie m(data);
+            if (!add_ring_report(m)) {
+                without += " " + name;
+                continue;
+            }
+            data = m.build();
+            with += " " + name;
+            n++;
+        } catch (const std::exception &e) {
+            logf("fe: %s %s: no mouse rows (%s)", file, name.c_str(), e.what());
+        }
+    }
+    logf("fe: %s: mouse rows in %d game pages:%s; no Update:%s", file, n, with.c_str(), without.c_str());
 }
 
 const Bytes &movie(const Container &c, const char *name)
@@ -1171,11 +1494,14 @@ bool fe_build_pages(const std::wstring &game_dir, const std::wstring &out_root)
         Movie opt(options);
         options_row(opt);
         c.movies["optionsmenuxbox"] = opt.build();
+        std::set<std::string> changed = {"pcsettings", lower(kBindings), "optionsmenuxbox", "blacktitlemenu", "blacktitlemenu2"};
+        for (const pcset::Group &g : pcset::groups()) changed.insert(lower(g.page));
+        ring_reports(c, changed, "FEMain.bin");
         Movie title(movie(c, "blacktitlemenu")); // QUIT under OPERATOR PROFILE (rows 25.1 apart, revealed 43/46/49)
-        main_menu_quit(title, 18, 25.1f, 49, 11, 12, "profileButton", "continueButton");
+        main_menu_quit(title, 18, 25.1f, 49, 11, 12, "profileButton", "continueButton", 3);
         c.movies["blacktitlemenu"] = title.build();
         Movie fresh(movie(c, "blacktitlemenu2")); // QUIT under OPTIONS (revealed 43/46)
-        main_menu_quit(fresh, 14, 25.0f, 46, 7, 8, "optionsButton", "startButton");
+        main_menu_quit(fresh, 14, 25.0f, 46, 7, 8, "optionsButton", "startButton", 2);
         c.movies["blacktitlemenu2"] = fresh.build();
     }, fe) && write_file(dir + L"FEMain.bin", fe);
     if (!main_ok) DeleteFileW((dir + L"FEMain.bin").c_str()); // not an old build of the pages
@@ -1183,6 +1509,7 @@ bool fe_build_pages(const std::wstring &game_dir, const std::wstring &out_root)
     // in-game Options in PseMenu.bin, loaded with the pause pages); both files or neither
     Bytes on, pse;
     bool pause_ok = rebuild(game_dir, L"InGameOn.bin", [](Container &c) {
+        ring_reports(c, {"pausemenu"}, "InGameOn.bin");
         Movie root(movie(c, "pausemenu"));
         pause_row(root);
         c.movies["pausemenu"] = root.build();
@@ -1190,6 +1517,7 @@ bool fe_build_pages(const std::wstring &game_dir, const std::wstring &out_root)
         Movie page(movie(c, "pausemenuoptionxbox"));
         pause_page(page);
         add_movie(c, lower(ingame("PCPage")), page.build());
+        ring_reports(c, {lower(ingame("PCPage"))}, "PseMenu.bin"); // after the copy: it is made from the original page
     }, pse) && write_file(dir + L"InGameOn.bin", on) && write_file(dir + L"PseMenu.bin", pse);
     if (!pause_ok) { // a half-written pair would point the pause menu at pages that are not there
         DeleteFileW((dir + L"InGameOn.bin").c_str());

@@ -127,6 +127,28 @@ void back()
     refresh();
 }
 
+int row_kind(int i)
+{
+    std::wstring title;
+    std::vector<Row> rs = rows(&title);
+    if (i < 0 || i >= (int)rs.size()) return 0;
+    switch (rs[i].kind) {
+    case Row::Link: return 1;
+    case Row::Choice: return 2;
+    case Row::Slider: return 3;
+    case Row::Key: return 4;
+    }
+    return 0;
+}
+
+int row_setting(int i)
+{
+    std::wstring title;
+    std::vector<Row> rs = rows(&title);
+    if (i < 0 || i >= (int)rs.size()) return -1;
+    return rs[i].kind == Row::Choice || rs[i].kind == Row::Slider ? rs[i].id : -1;
+}
+
 void refresh()
 {
     std::wstring title;
