@@ -504,3 +504,31 @@ MyMenu / the page timeline), key prompts, the effect probe.
   colour or a constant, set by the game per spawn) is dark, not the textures. BLACK on the Xbox shows white hit sparks
   on enemies, so this may be a port rendering difference. Next: log the colour these particle draws carry, then find
   where the spawn sets it.
+
+## RTX Remix (2026-12-13; branch pc-mods)
+
+- **Baseline:** RTX Remix 1.6.1 (x86 runtime: d3d9.dll bridge, .trex\ server) next to black.exe runs the port with
+  everything visible (Remix draws what it cannot path-trace by rasterising it), 1.7 of 7.2 GB VRAM on an RTX 3070 Ti
+  Laptop. Toggling "Raytracing Enabled" changes nothing on screen (user's screenshots, pixel diff only from motion):
+  every draw uses a translated vertex shader, so Remix path-traces nothing. Remix needs fixed-function draws:
+  world / view / projection transforms and declarations with standard usages.
+- **Vertex program census** (level 0, all 27 programs the game creates; the port logs them as `[vsh]` with
+  declaration and disassembly):
+  - 17 programs: `oPos = v0 . c-86..c-83` (world sectors, rigid atomics, simple meshes). FUN_0016f770 builds that
+    matrix as world x VIEW x PROJECTION, and VIEW / PROJECTION are the device's own transforms (+0xC60, mirrored by
+    the HLE), so per draw **world = WVP x inverse(VIEW x PROJECTION)**.
+  - 3 programs use c16..c19 instead (0C6B0D30, 0C6B69A0, 0C6B6D70; still to identify: first-person weapon, sky or
+    particles?): the same decomposition with that slot.
+  - 3 skinned programs (0C6B2490, 0C6B28A0, 0C6B5CC0): v1 PBYTE4 weights, v4 SHORT4 indices, 4 bones; bone rows are
+    3 x float4 at c[a0.x - 36 .. - 34] (index = row offset), skinned position then x c-86. Fixed-function indexed
+    vertex blending (WORLDMATRIX(i) = bone_i x world, 4 weights, UBYTE4 indices = index / 3) matches it.
+  - 0C6B18F0: morph, position = v0 + c-71 x (v10 - v0) (blend on the CPU or tweening); 0C6B6AE0: per-instance offset
+    c[a0.x - 36].xyz (v4 SHORT2) plus a sway term along c-92 (foliage?): position on the CPU.
+  - 7 screen-space programs (HUD, menus, post: positions already in pixels or `mov oPos, v0`): stay on shaders.
+  - Lighting in the programs (c-94..c-91: second-order terms of the normal, like spherical harmonics; vertex colours)
+    is the game's; under Remix it would come from Remix lights instead.
+- Vertex data: draw.cpp convert_vertices already expands the Xbox formats (NORMPACKED3, shorts) on the CPU per draw,
+  so a Remix path can reuse those buffers with a declaration of standard usages (POSITION, NORMAL, COLOR, TEXCOORD,
+  BLENDWEIGHT, BLENDINDICES) and no vertex shader.
+- Plan: (2) static world and rigid objects as fixed-function draws (world from the decomposition, VIEW / PROJECTION
+  from the device), checked with Remix's raytracing toggle; (3) the c16 programs; (4) skinning; (5) morph / sway.
