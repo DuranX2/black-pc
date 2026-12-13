@@ -279,6 +279,34 @@ void reset_defaults()
 
 bool fixed(int action, int slot) { return action == kPause && slot == 0; }
 
+std::string prompt_name(int game_action)
+{
+    ensure_defaults();
+    for (int i = 0; i < kCount; i++) {
+        if (kActions[i].game != game_action) continue;
+        for (int s = 0; s < kSlots; s++) {
+            uint16_t k = g_keys[i][s];
+            if (!k) continue;
+            switch (k) { // short, for one line of hint text
+            case VK_LBUTTON: return "LMB";
+            case VK_RBUTTON: return "RMB";
+            case VK_MBUTTON: return "MMB";
+            case VK_XBUTTON1: return "MOUSE 4";
+            case VK_XBUTTON2: return "MOUSE 5";
+            case KEY_WHEEL_UP: return "WHEEL UP";
+            case KEY_WHEEL_DOWN: return "WHEEL DOWN";
+            }
+            std::string name = narrow(key_name(k));
+            for (char &c : name) c = (char)toupper((unsigned char)c);
+            bool plain = !name.empty();
+            for (char c : name) plain = plain && (unsigned char)c >= 0x20 && (unsigned char)c < 0x7F;
+            if (plain) return name; // the game's fonts: stay with ASCII
+        }
+        return "";
+    }
+    return "";
+}
+
 std::wstring key_name(uint16_t k)
 {
     if (!k) return L"";

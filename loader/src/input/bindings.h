@@ -24,6 +24,9 @@ void set_key(int action, int slot, uint16_t k);
 void reset_defaults();
 bool fixed(int action, int slot); // Esc is always the first pause key (it also cancels a key capture)
 std::wstring key_name(uint16_t k);
+// The first key bound to the game's action (its binding-table index), short and upper case for the game's hint text
+// ("R", "LMB", "LEFT SHIFT"); "" if none is bound or the name is not plain ASCII.
+std::string prompt_name(int game_action);
 
 bool load_ini(const char *key, const char *value); // black.ini lines key_<ini>; false if not one of ours
 void save_ini(FILE *f);

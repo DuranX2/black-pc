@@ -108,6 +108,7 @@ void usage()
            "  --sprint          run 1.25x as fast while the Sprint key (Left Shift) is held (default off; PC SETTINGS > CONTROLS); --no-sprint\n"
            "  --lean-angle D    tactical lean: view roll at full lean in degrees (default 10); --lean-offset M: eye shift (0.35; PC SETTINGS > TWEAKS)\n"
            "  --no-reload-blur  no screen blur while reloading (default: on, as the original); --reload-blur\n"
+           "  --pad-prompts     hints show the pad's button icons (default: the bound keys); --key-prompts\n"
            "  --fast-menus      menu animations twice as fast (60 fps only; default off); --no-fast-menus\n"
            "  --cheat NAME      unlock (all missions), god, ammo (no ammo used), x2, x4, onehit (damage to enemies)\n"
            "  --fov D           horizontal field of view in play, 50-120 degrees (default 70, the game's; PC SETTINGS > VIDEO)\n"
@@ -252,6 +253,8 @@ bool parse_args()
             else g_cfg.lean_offset = std::clamp(f, -2.0f, 2.0f);
         } else if (a == L"--no-reload-blur") { g_cfg.reload_blur = false; settings_mark_cli("reloadblur"); }
         else if (a == L"--reload-blur") { g_cfg.reload_blur = true; settings_mark_cli("reloadblur"); }
+        else if (a == L"--pad-prompts") { g_cfg.key_prompts = false; settings_mark_cli("key_prompts"); }
+        else if (a == L"--key-prompts") { g_cfg.key_prompts = true; settings_mark_cli("key_prompts"); }
         else if (a == L"--fast-menus" || a == L"--no-fast-menus") { g_cfg.fast_menus = a == L"--fast-menus"; settings_mark_cli("fast_menus"); }
         else if (a == L"--cheat") {
             std::wstring v;
