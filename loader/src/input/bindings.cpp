@@ -11,8 +11,8 @@
 // so the keys mean the same action whatever controller layout is chosen in the game, and controllers keep working.
 //
 // Menus, pauses and cutscenes (no player update, see in_play) take no bound keys and nothing goes through the pad:
-// arrows, Enter and Backspace are the menus' own inputs (up, down, left, right, select, back; held arrows repeat),
-// which fe/calls.cpp gives the menus directly; Esc there only lets go of the mouse. A left click is Enter where no menu
+// arrows / WASD, Enter / Space and Backspace / Esc are the menus' own inputs (up, down, left, right, select, back;
+// held arrows and WASD repeat), which fe/calls.cpp gives the menus directly. A left click is Enter where no menu
 // takes it (START over the intro text, A for a hint). Outside the menus the game itself
 // waits for the pad (PRESS A TO CONTINUE after a hint, START to skip the mission's intro text): there Enter is A or
 // START (see apply). A key held across a switch between play and menus is ignored until it is released (a press that
@@ -140,22 +140,31 @@ bool g_was_play;
 bool g_freed_by_esc; // the pause key (or Esc in a menu) let go of the mouse: take it again when play starts
 bool g_release_was_down;
 
-// Menu keys -> the menus' input ids (FEInputId); held arrows repeat like the game's own pad input.
+// Menu keys -> the menus' input ids (FEInputId 1 up, 2 down, 3 left, 4 right, 5 select, 6 back); held arrows and
+// WASD repeat like the game's own pad input. Fixed, not rebindable (the wheel is input/menu_mouse.cpp's).
 struct MenuKey {
     uint16_t vk;
     int input;
     bool repeats;
 };
-const MenuKey kMenuKeys[] = {{VK_UP, 1, true}, {VK_DOWN, 2, true}, {VK_LEFT, 3, true}, {VK_RIGHT, 4, true},
-                             {VK_RETURN, 5, false}, {VK_BACK, 6, false}};
+const MenuKey kMenuKeys[] = {{VK_UP, 1, true},      {VK_DOWN, 2, true},  {VK_LEFT, 3, true}, {VK_RIGHT, 4, true},
+                             {'W', 1, true},        {'S', 2, true},      {'A', 3, true},     {'D', 4, true},
+                             {VK_RETURN, 5, false}, {VK_SPACE, 5, false}, {VK_BACK, 6, false}, {VK_ESCAPE, 6, false}};
 constexpr int kMenuKeyCount = sizeof kMenuKeys / sizeof kMenuKeys[0];
+
+// Marks the menu keys held now as stale, so a press that switched modes (or ended a key capture) does not also act.
+void stale_menu_keys(bool focus)
+{
+    for (const MenuKey &m : kMenuKeys)
+        if (focus && (GetAsyncKeyState(m.vk) & 0x8000)) g_stale[m.vk] = true;
+}
 constexpr ULONGLONG kRepeatDelay = 400, kRepeatEvery = 120; // ms
 bool g_menu_down[kMenuKeyCount];
 int g_repeat = -1; // the held arrow that repeats
 ULONGLONG g_repeat_at;
 std::atomic<int> g_menu_input;            // pressed at the last poll, until the menus take it
 std::atomic<uint32_t> g_menu_input_frame; // when
-bool g_menu_select;                       // Enter held (movies: skip)
+bool g_menu_select;                       // Enter or Space held (movies: skip)
 
 // A hint that stops the game (PRESS A TO CONTINUE: the HUD's hint code at 0x131C47 sets game object (*0x2D45F0) +
 // 0x21098 = 3 for the hint ids at 0x28AA80) is closed by the game on A or START of the player's controller (its channel
@@ -357,12 +366,11 @@ void apply(uint16_t &buttons, uint8_t analog[8], int16_t &lx, int16_t &ly, int16
 
     if (play != g_was_play) { // keys held now belong to the other mode: ignore them until released
         logf("[input] %s (frame %u)", play ? "in play: keys drive the game's actions" : "menu, pause or cutscene: "
-             "arrows / Enter / Backspace drive the menus", g_frame_count.load());
+             "arrows / WASD, Enter / Space and Backspace / Esc drive the menus", g_frame_count.load());
         for (int i = 0; i < kCount; i++)
             for (int s = 0; s < kSlots; s++)
                 if (raw_held(g_keys[i][s], focus, mouse)) g_stale[g_keys[i][s]] = true;
-        for (uint16_t k : {VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_BACK, VK_ESCAPE})
-            if (raw_held(k, focus, 0)) g_stale[k] = true;
+        stale_menu_keys(focus);
         if (play && focus) host3d::request_capture(true); // the menus leave the mouse free (input/menu_mouse.cpp)
         if (play) g_freed_by_esc = false;
         g_was_play = play;
@@ -449,7 +457,9 @@ void apply(uint16_t &buttons, uint8_t analog[8], int16_t &lx, int16_t &ly, int16
         g_menu_input_frame = g_frame_count.load();
         g_menu_input = input;
     }
-    g_menu_select = g_menu_down[4];
+    g_menu_select = false; // Enter or Space
+    for (int i = 0; i < kMenuKeyCount; i++)
+        if (kMenuKeys[i].input == 5 && g_menu_down[i]) g_menu_select = true;
     // Enter is the pad's A for the whole press when, as it went down, a hint stopped the game, or START when no menu
     // page was up (the intro text); a press a menu took stays the menu's.
     enum { kMenu, kA, kStart };
@@ -542,8 +552,7 @@ bool capture_poll(bool focus, int wheel)
     int a = g_cap_action, s = g_cap_slot;
     g_cap_action = -1;
     g_cap_changed = true;
-    for (uint16_t k : {VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_BACK, VK_ESCAPE})
-        if (focus && (GetAsyncKeyState(k) & 0x8000)) g_stale[k] = true; // not also a menu press when capture ends
+    stale_menu_keys(focus); // not also a menu press when capture ends
     if (pressed == VK_ESCAPE) {
         logf("[input] key bindings: cancelled");
         return true;
