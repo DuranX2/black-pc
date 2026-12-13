@@ -23,6 +23,11 @@ bool mouse_captured();
 void set_menu_mode(bool on);
 void set_cursor_hidden(bool on); // no cursor over the window while on (a movie plays)
 int menu_wheel_take();
+// Typing on the name-entry page (fe/name_typing.cpp): while on, the window keeps the characters typed (letters,
+// digits, space, Enter as '\r'); menu_typed hands them over (up to max, the rest stays). From any thread.
+void set_menu_typing(bool on);
+bool menu_typing();
+int menu_typed(char *out, int max);
 // The cursor over the game's picture while the mouse is not captured and the window is in front: 0..1 across and down.
 bool cursor_in_picture(float *x, float *y);
 void request_capture(bool on); // from any thread; capturing needs the window in front

@@ -7,6 +7,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <mutex>
 #include <string>
 
 // Common controls 6 (themed message boxes): a manifest dependency the linker
@@ -36,6 +38,10 @@ std::atomic<bool> g_captured{false};
 std::atomic<int> g_mouse_dx, g_mouse_dy, g_wheel, g_buttons;
 // Menus (input/menu_mouse.cpp): a click does not capture there (it goes to the menu), the wheel counts for the menus
 std::atomic<bool> g_menus{false};
+// Typing on the name-entry page: characters from WM_CHAR, for fe/name_typing.cpp.
+std::atomic<bool> g_menu_typing{false};
+std::mutex g_typed_lock;
+std::string g_typed;
 std::atomic<int> g_menu_wheel;
 bool g_hold_left; // the capturing click: masked until released
 constexpr UINT WM_APP_CAPTURE = WM_APP + 0x52; // wParam: 1 = capture, 0 = release (request_capture)
@@ -319,6 +325,13 @@ LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case WM_LBUTTONDOWN:
         if (!g_menus) capture_mouse(true); // in the menus the click is the menu's
         return 0;
+    case WM_CHAR:
+        if (g_menu_typing && wp < 0x80 && ((wp >= '0' && wp <= '9') || ((wp | 0x20) >= 'a' && (wp | 0x20) <= 'z') ||
+                                          wp == ' ' || wp == '\r')) {
+            std::lock_guard<std::mutex> lock(g_typed_lock);
+            if (g_typed.size() < 64) g_typed += (char)wp;
+        }
+        return 0;
     case WM_ACTIVATE:
         if (LOWORD(wp) == WA_INACTIVE) {
             capture_mouse(false);
@@ -483,6 +496,25 @@ void set_cursor_hidden(bool on)
 }
 
 int menu_wheel_take() { return g_menu_wheel.exchange(0); }
+
+void set_menu_typing(bool on)
+{
+    if (on == g_menu_typing) return;
+    g_menu_typing = on;
+    std::lock_guard<std::mutex> lock(g_typed_lock);
+    g_typed.clear();
+}
+
+bool menu_typing() { return g_menu_typing; }
+
+int menu_typed(char *out, int max)
+{
+    std::lock_guard<std::mutex> lock(g_typed_lock);
+    int n = std::min<int>(max, (int)g_typed.size());
+    memcpy(out, g_typed.data(), n);
+    g_typed.erase(0, n);
+    return n;
+}
 
 bool cursor_in_picture(float *x, float *y)
 {

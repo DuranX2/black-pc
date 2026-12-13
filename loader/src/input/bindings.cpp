@@ -190,6 +190,13 @@ bool no_menu_page()
     return fe && *(const char *)(uintptr_t)(fe + 0x3840) == 0;
 }
 
+// The name-entry keyboard page is up (its page name; fe/name_typing.cpp types on it).
+bool typing_page()
+{
+    uint32_t fe = *(const uint32_t *)(uintptr_t)xbe_va(0x002D199C);
+    return fe && _stricmp((const char *)(uintptr_t)(fe + 0x3840), "virtualkeyboard") == 0;
+}
+
 bool raw_held(uint16_t k, bool focus, int mouse)
 {
     if (k < g_script.size() && g_script[k]) return true;
@@ -454,10 +461,16 @@ void apply(uint16_t &buttons, uint8_t analog[8], int16_t &lx, int16_t &ly, int16
     sprint_input(sprint);
     inspect_input(inspect);
     bool menu_esc = false;
+    // On the name-entry page letters, digits, Space and Enter type (fe/name_typing.cpp): WASD, Space and Enter are not
+    // menu keys there. Arrows, Backspace (the page's Back is its backspace) and Esc stay.
+    bool typing = !play && focus && typing_page();
+    host3d::set_menu_typing(typing);
     int input = 0;
     ULONGLONG now = GetTickCount64();
     for (int i = 0; i < kMenuKeyCount; i++) {
-        bool h = !play && held(kMenuKeys[i].vk);
+        uint16_t vk = kMenuKeys[i].vk;
+        bool types = vk == 'W' || vk == 'A' || vk == 'S' || vk == 'D' || vk == VK_SPACE || vk == VK_RETURN;
+        bool h = !play && !(typing && types) && held(vk);
         if (h && !g_menu_down[i]) {
             input = kMenuKeys[i].input;
             g_repeat = kMenuKeys[i].repeats ? i : -1;

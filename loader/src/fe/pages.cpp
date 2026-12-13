@@ -24,6 +24,7 @@
 #include "common.h"
 #include "fe/apt.h"
 #include "fe/bind_list.h"
+#include "fe/name_typing.h"
 #include "fe/pause_ui.h"
 #include "fe/pc_settings.h"
 #include "fe/vars.h"
@@ -1536,6 +1537,14 @@ bool fe_build_pages(const std::wstring &game_dir, const std::wstring &out_root)
         std::set<std::string> changed = {"pcsettings", lower(kBindings), "optionsmenuxbox", "blacktitlemenu", "blacktitlemenu2"};
         for (const pcset::Group &g : pcset::groups()) changed.insert(lower(g.page));
         ring_reports(c, changed, "FEMain.bin");
+        try { // typing on the name-entry page, around the ring report's Update (fe/name_typing.cpp)
+            Movie vk(movie(c, "virtualkeyboard"));
+            name_typing_patch(vk);
+            c.movies["virtualkeyboard"] = vk.build();
+            logf("fe: virtualkeyboard: typing on the keyboard");
+        } catch (const std::exception &e) {
+            logf("fe: virtualkeyboard: no typing (%s)", e.what());
+        }
         Movie title(movie(c, "blacktitlemenu")); // QUIT under OPERATOR PROFILE (rows 25.1 apart, revealed 43/46/49)
         main_menu_quit(title, 18, 25.1f, 49, 11, 12, "profileButton", "continueButton", 3);
         c.movies["blacktitlemenu"] = title.build();
