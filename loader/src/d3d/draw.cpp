@@ -6,6 +6,7 @@
 #include "d3d/device.h"
 #include "d3d/dispatch.h"
 #include "d3d/host.h"
+#include "d3d/nv2a_vsh.h"
 #include "d3d/pshader.h"
 #include "d3d/pushbuf.h"
 #include "d3d/state.h"
@@ -17,6 +18,7 @@
 #include <wincodec.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <string>
 #include <unordered_map>
@@ -651,6 +653,7 @@ struct DrawCtx {
     Path path = Path::None;
     uint32_t fvf = 0;
     VertexShader *vs = nullptr;
+    bool remix = false; // drawn fixed-function for RTX Remix (remix_begin)
 };
 
 // --debug-draws N: describe the first N draws (vertex data, constants, key states).
@@ -894,7 +897,218 @@ void forget_sent_state()
 
 namespace {
 
-bool begin_draw(DrawCtx &ctx)
+// ---- RTX Remix mode (remix_mode = 1, --remix) ----
+// Remix path-traces only fixed-function draws: it needs world / view / projection transforms and vertex
+// declarations with standard usages. The game draws everything with vertex programs, so Remix rasterised it all.
+// Programs whose position is just v0 times the matrix at c-86..c-83 (the world sectors and rigid objects: 17 of
+// the 27 the game makes) are drawn here without shaders. That matrix is world x VIEW x PROJECTION
+// (FUN_0016f770 builds VIEW x PROJECTION from the device copies the game sets with SetTransform, which the host
+// device also has), so world = WVP x inverse(VIEW x PROJECTION) (remix_world), and world x VIEW x PROJECTION on the device gives
+// back the same positions. Skinned, morphed and offset programs, 2D, and the first-person gun (its FOV
+// scaling) stay on their shaders. NOTES.md "RTX Remix" has the census.
+struct M4d {
+    double m[4][4];
+};
+
+M4d mul(const M4d &a, const M4d &b)
+{
+    M4d r{};
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++)
+            for (int k = 0; k < 4; k++) r.m[i][j] += a.m[i][k] * b.m[k][j];
+    return r;
+}
+
+M4d from_d3d(const D3DMATRIX &x)
+{
+    M4d r;
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++) r.m[i][j] = x.m[i][j];
+    return r;
+}
+
+// Gauss-Jordan with partial pivoting; false if singular.
+bool invert(const M4d &in, M4d &out)
+{
+    double a[4][8];
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++) {
+            a[i][j] = in.m[i][j];
+            a[i][j + 4] = i == j ? 1.0 : 0.0;
+        }
+    for (int c = 0; c < 4; c++) {
+        int p = c;
+        for (int r = c + 1; r < 4; r++)
+            if (fabs(a[r][c]) > fabs(a[p][c])) p = r;
+        if (fabs(a[p][c]) < 1e-12) return false;
+        if (p != c)
+            for (int j = 0; j < 8; j++) std::swap(a[p][j], a[c][j]);
+        double inv = 1.0 / a[c][c];
+        for (int j = 0; j < 8; j++) a[c][j] *= inv;
+        for (int r = 0; r < 4; r++) {
+            if (r == c || a[r][c] == 0.0) continue;
+            double f = a[r][c];
+            for (int j = 0; j < 8; j++) a[r][j] -= f * a[c][j];
+        }
+    }
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++) out.m[i][j] = a[i][j + 4];
+    return true;
+}
+
+bool g_remix_world_dirty;  // the device's WORLD holds a remix draw's matrix, not the game's
+uint32_t g_remix_draws, g_remix_shader_draws, g_remix_frame_logged = ~0u;
+D3DMATRIX g_remix_vp_key[2];
+M4d g_remix_vp_inv, g_remix_vp;
+uint32_t g_remix_mismatch;
+bool g_remix_vp_ok, g_remix_vp_valid;
+std::unordered_map<const VertexShader *, IDirect3DVertexDeclaration9 *> g_remix_decls;
+
+bool remix_rigid(VertexShader *vs)
+{
+    if (!vs->remix_kind) {
+        bool rigid = false;
+        if (vs->program) {
+            std::string dis = vsh_disasm(vs->program, vs->program_insts);
+            rigid = dis.find("arl ") == std::string::npos;
+            for (const char *row : {"dp4 oPos.x, v0, c-86", "dp4 oPos.y, v0, c-85", "dp4 oPos.z, v0, c-84", "dp4 oPos.w, v0, c-83"})
+                rigid = rigid && dis.find(row) != std::string::npos;
+        }
+        bool pos3 = false;
+        for (uint32_t i = 0; i < vs->num_elements; i++)
+            if (vs->elements[i].reg == 0 && vs->elements[i].stream == 0) pos3 = true;
+        rigid = rigid && pos3;
+        vs->remix_kind = rigid ? 2 : 1;
+        logf("[remix] shader %p: %s", vs, rigid ? "fixed-function (world x view x projection)" : "stays on its shader");
+    }
+    return vs->remix_kind == 2;
+}
+
+// The converted vertices (16 bytes per declared element, draw.cpp convert_vertices) with standard usages:
+// v0 position, v2 normal, v9 / v10 the first two texture coordinates. Vertex colours (v3) are left out: the
+// fixed-function pipeline wants them as D3DCOLOR, and Remix lights the scene itself.
+IDirect3DVertexDeclaration9 *remix_decl(const VertexShader *vs)
+{
+    IDirect3DVertexDeclaration9 *&d = g_remix_decls[vs];
+    if (d) return d;
+    D3DVERTEXELEMENT9 el[8];
+    int n = 0;
+    for (uint32_t i = 0; i < vs->num_elements && n < 7; i++) {
+        WORD off = (WORD)(16 * i);
+        switch (vs->elements[i].reg) {
+        case 0: el[n++] = {0, off, D3DDECLTYPE_FLOAT3, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0}; break;
+        case 2: el[n++] = {0, off, D3DDECLTYPE_FLOAT3, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_NORMAL, 0}; break;
+        case 9: el[n++] = {0, off, D3DDECLTYPE_FLOAT2, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 0}; break;
+        case 10: el[n++] = {0, off, D3DDECLTYPE_FLOAT2, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 1}; break;
+        }
+    }
+    el[n] = D3DDECL_END();
+    if (FAILED(host3d::dev()->CreateVertexDeclaration(el, &d))) logf("[remix] CreateVertexDeclaration failed for shader %p", vs);
+    return d;
+}
+
+// The world matrix of the current draw, or false (then the draw stays on its shader).
+bool remix_world(D3DMATRIX &out)
+{
+    const D3DMATRIX &v = g_st.transforms[0], &p = g_st.transforms[1];
+    if (!g_remix_vp_valid || memcmp(&g_remix_vp_key[0], &v, sizeof v) || memcmp(&g_remix_vp_key[1], &p, sizeof p)) {
+        g_remix_vp_key[0] = v;
+        g_remix_vp_key[1] = p;
+        g_remix_vp_valid = true;
+        // The projection's z column (depth) is nearly w scaled and offset by near-plane terms: inverting through it
+        // magnified the float rounding of the game's matrix ~20000 times (tested: world translations off by
+        // 0.4 units). World and VIEW are affine, so x, y and w with the homogeneous column (V's last, 0 0 0 1)
+        // recover world exactly as well; the same columns are taken from WVP below.
+        g_remix_vp = mul(from_d3d(v), from_d3d(p));
+        M4d vq = g_remix_vp;
+        for (int i = 0; i < 4; i++) vq.m[i][2] = v.m[i][3];
+        g_remix_vp_ok = invert(vq, g_remix_vp_inv);
+        static int noted;
+        if (!g_remix_vp_ok && noted++ < 5) logf("[remix] VIEW x PROJECTION cannot be inverted (not set by the game yet?)");
+    }
+    if (!g_remix_vp_ok) return false;
+    // dp4 oPos.j, v0, c[-86 + j]: row vector v times a matrix whose column j is that constant.
+    M4d wvp;
+    const float(*c)[4] = &g_st.vs_constants[96 - 86];
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++) wvp.m[i][j] = j == 2 ? (i == 3 ? 1.0 : 0.0) : c[j][i];
+    M4d w = mul(wvp, g_remix_vp_inv);
+    // Check: world x VIEW x PROJECTION must give the game's matrix back, depth column included. A pass with a
+    // camera the game did not set with SetTransform (shadows, reflections, effect buffers) fails here and stays
+    // on its shader.
+    M4d back = mul(w, g_remix_vp);
+    double scale = 0, err = 0;
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++) {
+            scale = std::max(scale, fabs((double)c[j][i]));
+            err = std::max(err, fabs(back.m[i][j] - c[j][i]));
+        }
+    if (!(err <= 1e-3 * scale)) {
+        if (g_remix_mismatch++ < 10)
+            logf("[remix] draw left on its shader: its matrix is not world x VIEW x PROJECTION (error %.3g of %.3g)", err, scale);
+        return false;
+    }
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++) {
+            if (!std::isfinite(w.m[i][j])) return false;
+            out.m[i][j] = (float)w.m[i][j];
+        }
+    return true;
+}
+
+// Set up a fixed-function draw for `vs` (after the shader path's own setup in begin_draw). False: draw it with
+// the shader as usual.
+bool remix_begin(IDirect3DDevice9 *d, VertexShader *vs, bool game_ps)
+{
+    if (!remix_rigid(vs) || fov_viewmodel_scale() != 1.0f) return false;
+    // Blended draws (light beams, smoke, glass) need the game's pixel shader and vertex colours; without them
+    // a light beam came out as a solid white sheet. They stay on their shaders for now.
+    if (render_state()[XRS_ALPHABLENDENABLE]) return false;
+    D3DMATRIX world;
+    if (!remix_world(world)) return false;
+    set_vs(d, nullptr);
+    set_ps(d, nullptr);
+    d->SetTransform(D3DTS_WORLD, &world);
+    g_remix_world_dirty = true;
+    d->SetRenderState(D3DRS_LIGHTING, FALSE);
+    d->SetRenderState(D3DRS_FOGENABLE, FALSE);
+    g_rs_valid[XRS_LIGHTING] = g_rs_valid[XRS_FOGENABLE] = false; // the next draw sends the game's values again
+    apply_fvf_texture_scale(d);
+    if (game_ps) {
+        // The game's pixel shader (register combiners) is replaced by stage 0's texture, the material's albedo
+        // for Remix. Without vertex colours and lighting the diffuse colour is white.
+        bool tex = g_tex_sent[0] != nullptr;
+        d->SetTextureStageState(0, D3DTSS_COLOROP, tex ? D3DTOP_SELECTARG1 : D3DTOP_SELECTARG2);
+        d->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+        d->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+        d->SetTextureStageState(0, D3DTSS_ALPHAOP, tex ? D3DTOP_SELECTARG1 : D3DTOP_SELECTARG2);
+        d->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+        d->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
+        d->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, 0);
+        d->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+        d->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+        for (int s = 0; s < 2; s++) {
+            for (int t = 12; t < 21; t++) g_ts_valid[s][t] = false;
+            g_ts_valid[s][28] = false;
+        }
+    }
+    g_remix_draws++;
+    return true;
+}
+
+// Once a frame (begin_draw notices a new frame): how many draws went fixed-function, every 10 seconds or so.
+void remix_count_frame()
+{
+    uint32_t f = g_frame_count.load();
+    if (f == g_remix_frame_logged) return;
+    if (g_remix_frame_logged != ~0u && f % 600 == 0 && (g_remix_draws || g_remix_shader_draws))
+        logf("[remix] frame %u: %u draws fixed-function, %u on shaders", f, g_remix_draws, g_remix_shader_draws);
+    g_remix_frame_logged = f;
+    g_remix_draws = g_remix_shader_draws = 0;
+}
+
+// remix_ok: false where the vertices are not laid out by convert_vertices (immediate mode)
+bool begin_draw(DrawCtx &ctx, bool remix_ok = true)
 {
     IDirect3DDevice9 *d = host3d::dev();
     if (!d) return false;
@@ -908,8 +1122,13 @@ bool begin_draw(DrawCtx &ctx)
     if (hps) upload_ps_constants(d);
     else if (ps) apply_pixel_shader_fallback(d);
     uint32_t h = g_st.vertex_shader;
+    if (g_cfg.remix_mode) remix_count_frame();
     if (vs_is_fvf(h)) {
         if (h) {
+            if (g_remix_world_dirty) { // the game's own fixed-function draws use its WORLD
+                d->SetTransform(D3DTS_WORLD, &g_st.transforms[6]);
+                g_remix_world_dirty = false;
+            }
             set_vs(d, nullptr);
             set_fvf(d, h);
             apply_fvf_texture_scale(d);
@@ -917,11 +1136,16 @@ bool begin_draw(DrawCtx &ctx)
             ctx.fvf = h;
         }
     } else if (VertexShader *vs = vs_from_handle(h)) {
-        if (IDirect3DVertexShader9 *hv = vs_host_shader(vs)) {
+        if (g_cfg.remix_mode && remix_ok && remix_begin(d, vs, ps)) {
+            ctx.path = Path::Prog;
+            ctx.vs = vs;
+            ctx.remix = true;
+        } else if (IDirect3DVertexShader9 *hv = vs_host_shader(vs)) {
             set_vs(d, hv);
             upload_vs_constants(d);
             ctx.path = Path::Prog;
             ctx.vs = vs;
+            if (g_cfg.remix_mode) g_remix_shader_draws++;
         }
     }
     if (ctx.path == Path::None) {
@@ -1024,7 +1248,7 @@ void __stdcall D3DDevice_DrawVerticesUP(uint32_t PrimitiveType, uint32_t VertexC
     if (ctx.path == Path::Prog) {
         uint32_t stride = convert_vertices(ctx.vs, 0, VertexCount, (const uint8_t *)pVertexStreamZeroData, VertexStreamZeroStride);
         debug_draw("DrawVerticesUP", ctx, PrimitiveType, VertexCount, g_conv.data(), stride / 4);
-        set_decl(host3d::dev(), decl_for(ctx.vs));
+        set_decl(host3d::dev(), ctx.remix ? remix_decl(ctx.vs) : decl_for(ctx.vs));
         draw_up(PrimitiveType, VertexCount, g_conv.data(), stride);
         return;
     }
@@ -1043,7 +1267,7 @@ void __stdcall D3DDevice_DrawVertices(uint32_t PrimitiveType, uint32_t StartVert
     if (ctx.path == Path::Prog) {
         uint32_t stride = convert_vertices(ctx.vs, StartVertex, VertexCount, nullptr, 0);
         debug_draw("DrawVertices", ctx, PrimitiveType, VertexCount, g_conv.data(), stride / 4);
-        set_decl(host3d::dev(), decl_for(ctx.vs));
+        set_decl(host3d::dev(), ctx.remix ? remix_decl(ctx.vs) : decl_for(ctx.vs));
         draw_up(PrimitiveType, VertexCount, g_conv.data(), stride);
         return;
     }
@@ -1105,7 +1329,7 @@ void __stdcall D3DDevice_DrawIndexedVertices(uint32_t PrimitiveType, uint32_t Ve
         debug_draw("DrawIndexedVertices", ctx, PrimitiveType, VertexCount, g_conv.data(), stride / 4);
         if (debug_frame_active() && !g_cfg.debug_frame_end) // single debug frames only (ranges stay fast)
             dump_packed_normal_geometry(ctx.vs, PrimitiveType, VertexCount, pIndexData, mn, mx);
-        set_decl(host3d::dev(), decl_for(ctx.vs));
+        set_decl(host3d::dev(), ctx.remix ? remix_decl(ctx.vs) : decl_for(ctx.vs));
         // indices refer to vertex 0: point the data "mn vertices before" the converted block
         draw_indexed_up(PrimitiveType, VertexCount, pIndexData, (const uint8_t *)g_conv.data() - (size_t)mn * stride, stride);
         return;
@@ -1130,7 +1354,7 @@ void draw_immediate(uint32_t prim, const float *verts, uint32_t count, uint32_t 
 {
     perf::Scope perf_scope(perf::kDraw);
     DrawCtx ctx;
-    if (!begin_draw(ctx)) return;
+    if (!begin_draw(ctx, false)) return;
     if (ctx.path == Path::Prog) { // the 16 attribute slots are exactly the shader's v0-v15
         debug_draw("immediate", ctx, prim, count, verts, 64);
         uint32_t mask = (attr_mask | vs_input_mask(ctx.vs) | 1u) & 0xFFFF, n = 0;
@@ -1196,7 +1420,7 @@ void draw_inline_array(uint32_t prim, const uint32_t *data, uint32_t dwords)
         if (!in_stride) return;
         uint32_t count = dwords * 4 / in_stride;
         uint32_t stride = convert_vertices(ctx.vs, 0, count, (const uint8_t *)data, in_stride);
-        set_decl(host3d::dev(), decl_for(ctx.vs));
+        set_decl(host3d::dev(), ctx.remix ? remix_decl(ctx.vs) : decl_for(ctx.vs));
         draw_up(prim, count, g_conv.data(), stride);
         return;
     }

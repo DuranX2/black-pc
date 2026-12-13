@@ -532,3 +532,21 @@ MyMenu / the page timeline), key prompts, the effect probe.
   BLENDWEIGHT, BLENDINDICES) and no vertex shader.
 - Plan: (2) static world and rigid objects as fixed-function draws (world from the decomposition, VIEW / PROJECTION
   from the device), checked with Remix's raytracing toggle; (3) the c16 programs; (4) skinning; (5) morph / sway.
+- **Step 2, remix mode** (`remix_mode = 1` in black.ini or `--remix`; d3d/draw.cpp remix_begin): programs whose
+  disassembly has `dp4 oPos.x..w, v0, c-86..c-83` and no `arl` are drawn without shaders: WORLD from the
+  decomposition, a declaration of POSITION / NORMAL / TEXCOORD0 (v9) / TEXCOORD1 (v10) over convert_vertices'
+  buffer, lighting and fog off, stage 0's texture as the colour (the game's pixel shader is dropped). The inverse
+  skips the projection's z column (x, y, w and the homogeneous column): through z the float rounding of the game's
+  matrix was magnified ~20000x (0.4 units of world translation in a test); without it the round trip is exact to
+  float precision (0.0005 pixels at 2560x1440 over 1000 random cameras). Each draw checks world x VIEW x PROJECTION
+  against the game's matrix and stays on its shader if they differ (logged, first 10). Immediate-mode draws, the
+  first-person gun (FOV scale != 1) and all other programs stay on shaders. The log counts fixed-function and
+  shader draws every 600 frames (`[remix] frame`).
+- **Step 2 result (2026-12-13):** path tracing works. With the test rtx.conf (a sphere light on the camera, game lights
+  ignored, sceneScale 0.01) the level and props are lit by Remix with shadows and bounce light. Blended draws stay on
+  their shaders (dropping the pixel shader turned a light beam into a white sheet). Remix needs the main frame to be
+  exactly the back buffer's size (isRenderTargetPrimary in dxvk-remix): the port's 2560x1440 scene target matched
+  its 2560x1440 back buffer. A fully black picture with raytracing on was a lit-nothing scene (indoors, the default
+  fallback light is a distant light from above), not a camera problem. With raytracing on, everything still on a
+  shader (characters, gun, sky, HUD, effects) is not shown: next steps are UI texture tagging, the c16 programs,
+  skinning, and blended draws with vertex colours.

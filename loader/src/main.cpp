@@ -253,6 +253,7 @@ bool parse_args()
             else g_cfg.lean_offset = std::clamp(f, -2.0f, 2.0f);
         } else if (a == L"--no-reload-blur") { g_cfg.reload_blur = false; settings_mark_cli("reloadblur"); }
         else if (a == L"--reload-blur") { g_cfg.reload_blur = true; settings_mark_cli("reloadblur"); }
+        else if (a == L"--remix") { g_cfg.remix_mode = true; settings_mark_cli("remix_mode"); }
         else if (a == L"--pad-prompts") { g_cfg.key_prompts = false; settings_mark_cli("key_prompts"); }
         else if (a == L"--key-prompts") { g_cfg.key_prompts = true; settings_mark_cli("key_prompts"); }
         else if (a == L"--fast-menus" || a == L"--no-fast-menus") { g_cfg.fast_menus = a == L"--fast-menus"; settings_mark_cli("fast_menus"); }

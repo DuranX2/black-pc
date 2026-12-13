@@ -26,6 +26,7 @@ struct VertexShader {
     uint32_t program_type;        // 0x2078 normal, 0x6378 read/write, 0x7778 state
     IDirect3DVertexShader9 *host_vs; // translated program, or null (not translated yet)
     bool translate_failed;
+    uint8_t remix_kind;              // remix mode (draw.cpp): 0 not classified yet, 1 stays on its shader, 2 world x view x projection
 };
 constexpr uint32_t VSH_MAGIC = 0x48535658;
 
