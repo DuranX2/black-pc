@@ -583,3 +583,12 @@ MyMenu / the page timeline), key prompts, the effect probe.
   game and the port draw pre-transformed full-screen quads early in the frame, so the old rasterised level covered
   it. Left off (commented out in rtx.conf). The first-person gun (skinned, still on its shader) shows only in frames
   where a HUD draw comes before it (weapon swap, reload).
+- **Round B, skinning:** the skinned programs (characters, first-person hands and gun) use up to four bones a vertex:
+  indices v4 (SHORT4, row offsets: arl a0.x), weights v1 (PBYTE4), bone rows c[a0.x - 36 .. - 34], then the blended
+  position times c-86. They are drawn with fixed-function indexed vertex blending: D3DVBF_3WEIGHTS (bones - 1
+  weights; the last is 1 - their sum), BLENDINDICES = the raw v4 values as UBYTE4 (so fixed-function matrix n is the
+  bone at c[n - 36]; no multiple-of-3 assumption), WORLDMATRIX(n) = bone n x world for the bones a draw uses.
+  Remix 1.6.1 copies up to 256 WORLDMATRIX bones; DXVK's fixed-function blending indexes all 256 (caps say 8).
+  First test: the gun showed only while moving or firing. The skinned first-person draw is placed at the camera and
+  matched the sky test standing still (02D42E80 "sky"), so it went to Remix as sky. The sky test now also requires
+  an unskinned program and no depth write (the sky report: write 0).

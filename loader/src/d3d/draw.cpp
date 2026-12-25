@@ -656,6 +656,7 @@ struct DrawCtx {
     bool remix = false; // drawn fixed-function for RTX Remix (remix_begin)
     bool remix_colour = false; // with vertex colours (blended)
     bool remix2d = false; // a HUD draw for RTX Remix (remix_begin_2d)
+    bool remix_skin = false; // a skinned draw for RTX Remix (indexed vertex blending)
 };
 
 // --debug-draws N: describe the first N draws (vertex data, constants, key states).
@@ -968,6 +969,70 @@ uint32_t g_remix_sky_draws;
 uint32_t g_remix_mismatch;
 bool g_remix_vp_ok, g_remix_vp_valid;
 
+// Skinned programs (characters, the first-person hands and gun): up to four bones per vertex, indices in v4 (row
+// offsets, through arl a0.x), weights in v1, each bone three float4 rows at c[a0.x + base .. + 2]; the blended
+// position (dp4 rN.x..z, v0, ...) then times c-86 like a rigid program. Fixed-function indexed vertex blending does
+// the same with WORLDMATRIX(i) = bone_i x world (remix_skin_matrices); the lighting the program computes is the
+// game's, which Remix replaces.
+bool remix_classify_skin(VertexShader *vs, const std::string &dis)
+{
+    int bones = 0, base = 1000, posreg = -1;
+    bool skinned_from_v0 = false, uv_computed = false, offsets_ok = true;
+    size_t at = 0;
+    while (at < dis.size()) {
+        size_t nl = dis.find('\n', at);
+        std::string line = dis.substr(at, nl == std::string::npos ? std::string::npos : nl - at);
+        at = nl == std::string::npos ? dis.size() : nl + 1;
+        size_t colon = line.find(": ");
+        if (colon == std::string::npos) continue;
+        line = line.substr(colon + 2);
+        size_t fin = line.find("   (final)");
+        if (fin != std::string::npos) line.erase(fin);
+        for (size_t part = 0; part != std::string::npos;) {
+            size_t plus = line.find("  +  ", part);
+            std::string ins = line.substr(part, plus == std::string::npos ? std::string::npos : plus - part);
+            part = plus == std::string::npos ? std::string::npos : plus + 5;
+            size_t sp = ins.find(' '), comma = ins.find(',');
+            if (sp == std::string::npos || comma == std::string::npos || comma < sp) continue;
+            std::string op = ins.substr(0, sp), dst = ins.substr(sp + 1, comma - sp - 1), srcs = ins.substr(comma + 1);
+            while (!srcs.empty() && srcs[0] == ' ') srcs.erase(0, 1);
+            if (op == "arl") {
+                if (dst != "a0.x" || (srcs != "v4" && srcs != "v4.x" && srcs != "v4.y" && srcs != "v4.z" && srcs != "v4.w")) return false;
+                bones++;
+                continue;
+            }
+            for (size_t c = srcs.find("c[a0.x"); c != std::string::npos; c = srcs.find("c[a0.x", c + 1)) {
+                int off = 0;
+                if (sscanf(srcs.c_str() + c, "c[a0.x%d]", &off) != 1) off = 0;
+                if (base == 1000) base = off;
+                if (off < base || off > base + 2) offsets_ok = false;
+            }
+            int r = -1;
+            if (op == "dp4" && sscanf(dst.c_str(), "r%d.x", &r) == 1 && srcs.compare(0, 4, "v0, ") == 0) skinned_from_v0 = true;
+            if (op == "dp4" && dst == "oPos.x" && sscanf(srcs.c_str(), "r%d, c-86", &r) == 1) posreg = r;
+            if (dst.compare(0, 3, "oT0") == 0 && dst != "oT0.zw" && !(op == "mov" && srcs == "v9")) uv_computed = true;
+        }
+    }
+    if (bones < 1 || bones > 4 || base == 1000 || !offsets_ok || posreg < 0 || !skinned_from_v0 || uv_computed) return false;
+    const char comp[3] = {'y', 'z', 'w'};
+    for (int k = 0; k < 3; k++) {
+        char want[40];
+        snprintf(want, sizeof want, "dp4 oPos.%c, r%d, c%d", comp[k], posreg, -85 + k);
+        if (dis.find(want) == std::string::npos) return false;
+    }
+    bool v0 = false, v1 = false, v4 = false;
+    for (uint32_t i = 0; i < vs->num_elements; i++) {
+        v0 = v0 || vs->elements[i].reg == 0;
+        v1 = v1 || vs->elements[i].reg == 1;
+        v4 = v4 || vs->elements[i].reg == 4;
+    }
+    if (!v0 || !v4 || (bones > 1 && !v1)) return false;
+    vs->remix_row = -86;
+    vs->remix_skin_base = (int8_t)base;
+    vs->remix_skin_bones = (uint8_t)bones;
+    return true;
+}
+
 // Screen-space programs (HUD, menus, text; also full-screen post-processing passes): position = v0 times and plus
 // constants, already in Xbox screen pixels, and colours / texture coordinates copied from inputs. Seen forms:
 //   mad oPos.xyz, v0.xyzz, cA.xyzz, r0.xyzz (mov r0.xyz, cB; rcp oPos.w, v0.w)   menus and text
@@ -1090,6 +1155,13 @@ bool remix_rigid(VertexShader *vs)
             if (vs->elements[i].reg == 0 && vs->elements[i].stream == 0) pos3 = true;
         rigid = rigid && pos3 && uv;
         vs->remix_kind = rigid ? 2 : 1;
+        if (!rigid && remix_classify_skin(vs, dis)) {
+            vs->remix_kind = 4;
+            vs->remix_flags = 0;
+            logf("[remix] shader %p: skinned (%d bones a vertex, rows c[a0.x%+d]) as indexed vertex blending", vs, vs->remix_skin_bones,
+                 vs->remix_skin_base);
+            return true;
+        }
         if (!rigid && remix_classify_2d(vs, dis)) {
             vs->remix_kind = 3;
             logf("[remix] shader %p: screen space (HUD) as orthographic fixed-function, oPos = v0 * c%d + c%d; oD0 v%d, oT0 v%d, oT1 v%d",
@@ -1104,7 +1176,7 @@ bool remix_rigid(VertexShader *vs)
         else
             logf("[remix] shader %p: stays on its shader", vs);
     }
-    return vs->remix_kind == 2;
+    return vs->remix_kind == 2 || vs->remix_kind == 4;
 }
 
 // The fixed-function vertex: position, normal (v2), colour (v3, D3DCOLOR: what Remix reads), uv0 (v9), uv1 (v10),
@@ -1246,6 +1318,112 @@ bool remix_world(const VertexShader *vs, D3DMATRIX &out)
         }
     return true;
 }
+
+// Skinned draws: position, blend weights (bones - 1 of them: the last is 1 - their sum), blend indices (UBYTE4: the
+// raw v4 values, so fixed-function matrix n is the bone whose rows start at c[n + base]), normal, uv0, uv1.
+struct RemixSkinLayout {
+    int src[6] = {-1, -1, -1, -1, -1, -1}; // pos v0, weights v1, indices v4, normal v2, uv0 v9, uv1 v10
+    int off[6] = {-1, -1, -1, -1, -1, -1};
+    uint32_t stride = 0;
+};
+
+RemixSkinLayout remix_skin_layout(const VertexShader *vs)
+{
+    RemixSkinLayout l;
+    const uint8_t regs[6] = {0, 1, 4, 2, 9, 10};
+    const uint32_t size[6] = {12, 4u * (vs->remix_skin_bones > 1 ? vs->remix_skin_bones - 1u : 0u), 4, 12, 8, 8};
+    for (int k = 0; k < 6; k++) {
+        if (size[k] == 0) continue;
+        for (uint32_t i = 0; i < vs->num_elements; i++)
+            if (vs->elements[i].reg == regs[k]) l.src[k] = (int)i;
+        if (l.src[k] < 0) continue;
+        l.off[k] = (int)l.stride;
+        l.stride += size[k];
+    }
+    return l;
+}
+
+std::unordered_map<const VertexShader *, IDirect3DVertexDeclaration9 *> g_remix_skin_decls;
+
+IDirect3DVertexDeclaration9 *remix_skin_decl(const VertexShader *vs)
+{
+    IDirect3DVertexDeclaration9 *&d = g_remix_skin_decls[vs];
+    if (d) return d;
+    RemixSkinLayout l = remix_skin_layout(vs);
+    const BYTE wtype[4] = {0, D3DDECLTYPE_FLOAT1, D3DDECLTYPE_FLOAT2, D3DDECLTYPE_FLOAT3};
+    const BYTE type[6] = {D3DDECLTYPE_FLOAT3, wtype[vs->remix_skin_bones > 1 ? vs->remix_skin_bones - 1 : 0], D3DDECLTYPE_UBYTE4,
+                          D3DDECLTYPE_FLOAT3, D3DDECLTYPE_FLOAT2, D3DDECLTYPE_FLOAT2};
+    const BYTE usage[6] = {D3DDECLUSAGE_POSITION, D3DDECLUSAGE_BLENDWEIGHT, D3DDECLUSAGE_BLENDINDICES, D3DDECLUSAGE_NORMAL,
+                           D3DDECLUSAGE_TEXCOORD, D3DDECLUSAGE_TEXCOORD};
+    const BYTE index[6] = {0, 0, 0, 0, 0, 1};
+    D3DVERTEXELEMENT9 el[7];
+    int n = 0;
+    for (int k = 0; k < 6; k++)
+        if (l.off[k] >= 0) el[n++] = {0, (WORD)l.off[k], type[k], D3DDECLMETHOD_DEFAULT, usage[k], index[k]};
+    el[n] = D3DDECL_END();
+    if (FAILED(host3d::dev()->CreateVertexDeclaration(el, &d))) logf("[remix] CreateVertexDeclaration failed for skinned shader %p", vs);
+    return d;
+}
+
+D3DMATRIX g_remix_skin_world; // the draw's world (remix_world), for the bones
+uint8_t g_remix_bone_used[256];
+
+const uint8_t *remix_skin_pack(const VertexShader *vs, uint32_t count, uint32_t conv_stride, uint32_t *stride)
+{
+    RemixSkinLayout l = remix_skin_layout(vs);
+    *stride = l.stride;
+    if (g_remix_pack.size() < (size_t)count * l.stride) g_remix_pack.resize((size_t)count * l.stride);
+    memset(g_remix_bone_used, 0, sizeof g_remix_bone_used);
+    const uint8_t *src = (const uint8_t *)g_conv.data();
+    uint8_t *dst = g_remix_pack.data();
+    const int bones = vs->remix_skin_bones;
+    for (uint32_t v = 0; v < count; v++, src += conv_stride, dst += l.stride) {
+        memcpy(dst + l.off[0], src + 16 * l.src[0], 12);
+        if (l.off[1] >= 0) memcpy(dst + l.off[1], src + 16 * l.src[1], 4 * (bones - 1));
+        const float *ix = (const float *)(src + 16 * l.src[2]);
+        uint8_t b[4] = {0, 0, 0, 0};
+        for (int k = 0; k < bones; k++) {
+            long n = lroundf(ix[k]);
+            b[k] = (uint8_t)(n < 0 ? 0 : n > 255 ? 255 : n);
+            g_remix_bone_used[b[k]] = 1;
+        }
+        memcpy(dst + l.off[2], b, 4);
+        if (l.off[3] >= 0) memcpy(dst + l.off[3], src + 16 * l.src[3], 12);
+        if (l.off[4] >= 0) memcpy(dst + l.off[4], src + 16 * l.src[4], 8);
+        if (l.off[5] >= 0) memcpy(dst + l.off[5], src + 16 * l.src[5], 8);
+    }
+    return g_remix_pack.data();
+}
+
+// WORLDMATRIX(n) = bone n x world for every bone the draw's vertices use. Bone n: the program's skinned position
+// is (dot(v, c[n + base]), dot(v, c[n + base + 1]), dot(v, c[n + base + 2]), v.w), a row-vector matrix whose
+// column k is row k.
+void remix_skin_matrices(IDirect3DDevice9 *d, const VertexShader *vs)
+{
+    M4d w = from_d3d(g_remix_skin_world);
+    int used = 0;
+    for (int n = 0; n < 256; n++) {
+        if (!g_remix_bone_used[n]) continue;
+        int slot = 96 + vs->remix_skin_base + n;
+        if (slot < 0 || slot + 2 >= 192) continue;
+        M4d bone{};
+        for (int i = 0; i < 4; i++) {
+            for (int k = 0; k < 3; k++) bone.m[i][k] = g_st.vs_constants[slot + k][i];
+            bone.m[i][3] = i == 3 ? 1.0 : 0.0;
+        }
+        M4d m = mul(bone, w);
+        D3DMATRIX out;
+        for (int i = 0; i < 4; i++)
+            for (int j = 0; j < 4; j++) out.m[i][j] = (float)m.m[i][j];
+        d->SetTransform(D3DTS_WORLDMATRIX(n), &out);
+        used++;
+    }
+    static int noted;
+    if (noted++ < 3) logf("[remix] skinned draw: %d bones set (shader %p)", used, vs);
+}
+
+bool g_remix_blend_dirty; // the device has vertex blending on (a skinned draw)
+uint32_t g_remix_skin_draws;
 
 // HUD draws: position (v0, Xbox screen pixels), colour 0 (D3DCOLOR) and texture coordinates 0-3 (float4: projective
 // texture modes read w) copied from the registers the program copies to oD0 / oT0-oT3.
@@ -1411,13 +1589,23 @@ bool remix_begin(IDirect3DDevice9 *d, VertexShader *vs, bool game_ps, bool *colo
     set_vs(d, nullptr);
     set_ps(d, nullptr);
     d->SetTransform(D3DTS_WORLD, &world);
+    if (vs->remix_kind == 4) {
+        static const DWORD blend[5] = {0, D3DVBF_0WEIGHTS, D3DVBF_1WEIGHTS, D3DVBF_2WEIGHTS, D3DVBF_3WEIGHTS};
+        g_remix_skin_world = world;
+        d->SetRenderState(D3DRS_VERTEXBLEND, blend[vs->remix_skin_bones]);
+        d->SetRenderState(D3DRS_INDEXEDVERTEXBLENDENABLE, TRUE);
+        g_remix_blend_dirty = true;
+        g_remix_skin_draws++;
+    }
     // The sky dome is placed at the camera every frame (no level geometry is). Path-traced as geometry it is a
     // shell round the level that no sunlight gets through. With the viewport's depth range at 1-1 (the far plane:
     // behind everything, as a sky is anyway; 0.99 would be ~10 m away with this depth) Remix takes it as sky
     // (MinZ >= rtx.skyMinZThreshold, default 1) and draws it as the backdrop and sky light. Its depth test
     // passes at 1 (LESSEQUAL), so it still shows with raytracing off.
     double dx = world._41 - g_remix_cam[0], dy = world._42 - g_remix_cam[1], dz = world._43 - g_remix_cam[2];
-    bool sky = dx * dx + dy * dy + dz * dz < 0.01 * 0.01;
+    // Only an unskinned draw without depth writes: the first-person hands and gun are placed at the camera too
+    // (standing still they matched exactly, went to Remix as sky and vanished; moving, the bob moved them off it).
+    bool sky = vs->remix_kind == 2 && !render_state()[XRS_ZWRITEENABLE] && dx * dx + dy * dy + dz * dz < 0.01 * 0.01;
     g_remix_sky_buffers = sky;
     if (sky) {
         // Remix's sky shader multiplies by the vertex colour: v3, the program's constant oD0 (the tint), or white.
@@ -1523,11 +1711,12 @@ void remix_count_frame()
     if (f == g_remix_frame_logged) return;
     if (g_remix_frame_logged != ~0u && f % 600 == 0 && (g_remix_draws || g_remix_shader_draws))
         logf("[remix] frame %u: %u draws fixed-function (%u sky, sky buffers rewritten %u times since the last line), %u HUD (%u "
-             "passes over the frame left on shaders), %u on shaders",
-             f, g_remix_draws, g_remix_sky_draws, g_sky_uploads, g_remix_2d_draws, g_remix_2d_skipped, g_remix_shader_draws);
+             "passes over the frame left on shaders), %u skinned, %u on shaders",
+             f, g_remix_draws, g_remix_sky_draws, g_sky_uploads, g_remix_2d_draws, g_remix_2d_skipped, g_remix_skin_draws,
+             g_remix_shader_draws);
     if (f % 600 == 0) g_sky_uploads = 0;
     g_remix_frame_logged = f;
-    g_remix_draws = g_remix_shader_draws = g_remix_sky_draws = g_remix_2d_draws = g_remix_2d_skipped = 0;
+    g_remix_draws = g_remix_shader_draws = g_remix_sky_draws = g_remix_2d_draws = g_remix_2d_skipped = g_remix_skin_draws = 0;
 }
 
 // remix_ok: false where the vertices are not laid out by convert_vertices (immediate mode)
@@ -1547,6 +1736,11 @@ bool begin_draw(DrawCtx &ctx, bool remix_ok = true)
     uint32_t h = g_st.vertex_shader;
     if (g_cfg.remix_mode) remix_count_frame();
     g_remix_sky_buffers = false;
+    if (g_remix_blend_dirty) { // the previous draw was skinned
+        d->SetRenderState(D3DRS_VERTEXBLEND, D3DVBF_DISABLE);
+        d->SetRenderState(D3DRS_INDEXEDVERTEXBLENDENABLE, FALSE);
+        g_remix_blend_dirty = false;
+    }
     if (g_remix_2d_dirty) { // the previous draw was HUD: the game's transforms back (Remix's camera reads them)
         d->SetTransform(D3DTS_WORLD, &g_st.transforms[6]);
         d->SetTransform(D3DTS_VIEW, &g_st.transforms[0]);
@@ -1574,6 +1768,7 @@ bool begin_draw(DrawCtx &ctx, bool remix_ok = true)
             ctx.path = Path::Prog;
             ctx.vs = vs;
             ctx.remix = true;
+            ctx.remix_skin = vs->remix_kind == 4;
         } else if (g_cfg.remix_mode && remix_ok && remix_begin_2d(d, vs)) {
             ctx.path = Path::Prog;
             ctx.vs = vs;
@@ -1605,6 +1800,12 @@ bool begin_draw(DrawCtx &ctx, bool remix_ok = true)
 // translated shader, or repacked with standard usages for a remix draw (*stride updated).
 const uint8_t *prog_vertices(const DrawCtx &ctx, uint32_t count, uint32_t *stride)
 {
+    if (ctx.remix_skin) {
+        set_decl(host3d::dev(), remix_skin_decl(ctx.vs));
+        const uint8_t *data = remix_skin_pack(ctx.vs, count, *stride, stride);
+        remix_skin_matrices(host3d::dev(), ctx.vs);
+        return data;
+    }
     if (ctx.remix2d) {
         set_decl(host3d::dev(), remix2d_decl(ctx.vs));
         return remix2d_pack(ctx.vs, count, *stride, stride);
