@@ -655,6 +655,7 @@ struct DrawCtx {
     VertexShader *vs = nullptr;
     bool remix = false; // drawn fixed-function for RTX Remix (remix_begin)
     bool remix_colour = false; // with vertex colours (blended)
+    bool remix2d = false; // a HUD draw for RTX Remix (remix_begin_2d)
 };
 
 // --debug-draws N: describe the first N draws (vertex data, constants, key states).
@@ -967,6 +968,70 @@ uint32_t g_remix_sky_draws;
 uint32_t g_remix_mismatch;
 bool g_remix_vp_ok, g_remix_vp_valid;
 
+// Screen-space programs (HUD, menus, text; also full-screen post-processing passes): position = v0 times and plus
+// constants, already in Xbox screen pixels, and colours / texture coordinates copied from inputs. Seen forms:
+//   mad oPos.xyz, v0.xyzz, cA.xyzz, r0.xyzz (mov r0.xyz, cB; rcp oPos.w, v0.w)   menus and text
+//   add oPos.xyz, v0.xyzz, cB.xyzz (mov oPos.w, cB.w)                           HUD
+//   mul r2, v0, cA + add oPos, r2, cB                                           HUD
+//   mov oPos, v0                                                                full-screen passes
+// Remix draws a fixed-function draw with an orthographic projection (PROJECTION._44 == 1) and no depth write as UI,
+// rasterised over the path-traced picture; remix_begin_2d builds that projection from these constants.
+bool remix_classify_2d(VertexShader *vs, const std::string &dis)
+{
+    int a = 127, b = 127, r0c = 127, r2a = 127;
+    bool pos = false;
+    uint8_t src[5] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+    size_t at = 0;
+    while (at < dis.size()) {
+        size_t nl = dis.find('\n', at);
+        std::string line = dis.substr(at, nl == std::string::npos ? std::string::npos : nl - at);
+        at = nl == std::string::npos ? dis.size() : nl + 1;
+        size_t colon = line.find(": ");
+        if (colon == std::string::npos) continue;
+        line = line.substr(colon + 2);
+        size_t fin = line.find("   (final)");
+        if (fin != std::string::npos) line.erase(fin);
+        for (size_t part = 0; part != std::string::npos;) {
+            size_t plus = line.find("  +  ", part);
+            std::string ins = line.substr(part, plus == std::string::npos ? std::string::npos : plus - part);
+            part = plus == std::string::npos ? std::string::npos : plus + 5;
+            size_t sp = ins.find(' '), comma = ins.find(',');
+            if (sp == std::string::npos || comma == std::string::npos || comma < sp) continue;
+            std::string op = ins.substr(0, sp), dst = ins.substr(sp + 1, comma - sp - 1), srcs = ins.substr(comma + 1);
+            while (!srcs.empty() && srcs[0] == ' ') srcs.erase(0, 1);
+            int n = 0;
+            if (op == "mov" && dst == "r0.xyz" && sscanf(srcs.c_str(), "c%d", &n) == 1) r0c = n;
+            else if (op == "mul" && dst == "r2" && sscanf(srcs.c_str(), "v0, c%d", &n) == 1) r2a = n;
+            if (dst.compare(0, 4, "oPos") == 0) {
+                pos = true;
+                if (dst == "oPos.w" && (op == "rcp" || op == "mov")) continue; // w only feeds interpolation
+                if (op == "mad" && dst == "oPos.xyz" && sscanf(srcs.c_str(), "v0.xyzz, c%d.xyzz, r0.xyzz", &n) == 1 && r0c != 127) a = n, b = r0c;
+                else if (op == "add" && dst == "oPos.xyz" && sscanf(srcs.c_str(), "v0.xyzz, c%d.xyzz", &n) == 1) b = n;
+                else if (op == "add" && dst == "oPos" && sscanf(srcs.c_str(), "r2, c%d", &n) == 1 && r2a != 127) a = r2a, b = n;
+                else if (op == "mov" && dst == "oPos" && srcs == "v0") {
+                } else
+                    return false;
+                continue;
+            }
+            if (dst[0] == 'o') { // outputs other than the position: plain copies of inputs only
+                int slot = dst.compare(0, 3, "oD0") == 0 ? 0 : dst.compare(0, 2, "oT") == 0 && dst.size() >= 3 && dst[2] >= '0' && dst[2] <= '3' ? 1 + dst[2] - '0' : -1;
+                int reg = 0;
+                if (slot < 0 || op != "mov" || sscanf(srcs.c_str(), "v%d", &reg) != 1 || srcs.find(',') != std::string::npos) return false;
+                src[slot] = (uint8_t)reg;
+            }
+        }
+    }
+    if (!pos) return false;
+    bool v0 = false;
+    for (uint32_t i = 0; i < vs->num_elements; i++)
+        if (vs->elements[i].reg == 0 && vs->elements[i].stream == 0) v0 = true;
+    if (!v0) return false;
+    vs->remix2d_a = (int8_t)a;
+    vs->remix2d_b = (int8_t)b;
+    memcpy(vs->remix2d_src, src, 5);
+    return true;
+}
+
 // Classify a program from its disassembly: position = v0 times four consecutive constants (any slot: c-86 for the
 // world, c16 for others), no address register (skinning, instancing), and texture coordinate 0 not computed (from
 // v9 or not written; an environment-mapped program computes it and stays on its shader). Flags: colour from v3, oT0 = v9 + c-70.
@@ -1025,6 +1090,13 @@ bool remix_rigid(VertexShader *vs)
             if (vs->elements[i].reg == 0 && vs->elements[i].stream == 0) pos3 = true;
         rigid = rigid && pos3 && uv;
         vs->remix_kind = rigid ? 2 : 1;
+        if (!rigid && remix_classify_2d(vs, dis)) {
+            vs->remix_kind = 3;
+            logf("[remix] shader %p: screen space (HUD) as orthographic fixed-function, oPos = v0 * c%d + c%d; oD0 v%d, oT0 v%d, oT1 v%d",
+                 vs, vs->remix2d_a, vs->remix2d_b, vs->remix2d_src[0] == 0xFF ? -1 : vs->remix2d_src[0],
+                 vs->remix2d_src[1] == 0xFF ? -1 : vs->remix2d_src[1], vs->remix2d_src[2] == 0xFF ? -1 : vs->remix2d_src[2]);
+            return false;
+        }
         vs->remix_row = (int8_t)row;
         vs->remix_flags = flags;
         if (rigid)
@@ -1172,6 +1244,120 @@ bool remix_world(const VertexShader *vs, D3DMATRIX &out)
             if (!std::isfinite(w.m[i][j])) return false;
             out.m[i][j] = (float)w.m[i][j];
         }
+    return true;
+}
+
+// HUD draws: position (v0, Xbox screen pixels), colour 0 (D3DCOLOR) and texture coordinates 0-3 (float4: projective
+// texture modes read w) copied from the registers the program copies to oD0 / oT0-oT3.
+struct Remix2DLayout {
+    int src[5] = {-1, -1, -1, -1, -1}, off[6] = {-1, -1, -1, -1, -1, -1}; // [5] = position
+    int pos_src = -1;
+    uint32_t stride = 0;
+};
+
+Remix2DLayout remix2d_layout(const VertexShader *vs)
+{
+    Remix2DLayout l;
+    for (uint32_t i = 0; i < vs->num_elements; i++)
+        if (vs->elements[i].reg == 0) l.pos_src = (int)i;
+    l.off[5] = 0;
+    l.stride = 12;
+    for (int k = 0; k < 5; k++) {
+        if (vs->remix2d_src[k] == 0xFF) continue;
+        for (uint32_t i = 0; i < vs->num_elements; i++)
+            if (vs->elements[i].reg == vs->remix2d_src[k]) l.src[k] = (int)i;
+        l.off[k] = (int)l.stride; // an input the declaration lacks reads as 0 0 0 1 (as on the Xbox)
+        l.stride += k == 0 ? 4 : 16;
+    }
+    return l;
+}
+
+std::unordered_map<const VertexShader *, IDirect3DVertexDeclaration9 *> g_remix2d_decls;
+
+IDirect3DVertexDeclaration9 *remix2d_decl(const VertexShader *vs)
+{
+    IDirect3DVertexDeclaration9 *&d = g_remix2d_decls[vs];
+    if (d) return d;
+    Remix2DLayout l = remix2d_layout(vs);
+    D3DVERTEXELEMENT9 el[7];
+    int n = 0;
+    el[n++] = {0, 0, D3DDECLTYPE_FLOAT3, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0};
+    for (int k = 0; k < 5; k++)
+        if (l.off[k] >= 0)
+            el[n++] = {0, (WORD)l.off[k], (BYTE)(k == 0 ? D3DDECLTYPE_D3DCOLOR : D3DDECLTYPE_FLOAT4), D3DDECLMETHOD_DEFAULT,
+                       (BYTE)(k == 0 ? D3DDECLUSAGE_COLOR : D3DDECLUSAGE_TEXCOORD), (BYTE)(k == 0 ? 0 : k - 1)};
+    el[n] = D3DDECL_END();
+    if (FAILED(host3d::dev()->CreateVertexDeclaration(el, &d))) logf("[remix] CreateVertexDeclaration failed for HUD shader %p", vs);
+    return d;
+}
+
+const uint8_t *remix2d_pack(const VertexShader *vs, uint32_t count, uint32_t conv_stride, uint32_t *stride)
+{
+    Remix2DLayout l = remix2d_layout(vs);
+    *stride = l.stride;
+    if (g_remix_pack.size() < (size_t)count * l.stride) g_remix_pack.resize((size_t)count * l.stride);
+    const uint8_t *src = (const uint8_t *)g_conv.data();
+    uint8_t *dst = g_remix_pack.data();
+    static const float unit[4] = {0, 0, 0, 1};
+    for (uint32_t v = 0; v < count; v++, src += conv_stride, dst += l.stride) {
+        memcpy(dst, l.pos_src >= 0 ? (const float *)(src + 16 * l.pos_src) : unit, 12);
+        for (int k = 0; k < 5; k++) {
+            if (l.off[k] < 0) continue;
+            const float *f = l.src[k] >= 0 ? (const float *)(src + 16 * l.src[k]) : unit;
+            if (k == 0) {
+                auto b = [](float x) { return (uint32_t)lroundf((x < 0 ? 0 : x > 1 ? 1 : x) * 255.0f); };
+                uint32_t c = b(f[3]) << 24 | b(f[0]) << 16 | b(f[1]) << 8 | b(f[2]);
+                memcpy(dst + l.off[k], &c, 4);
+            } else {
+                memcpy(dst + l.off[k], f, 16);
+            }
+        }
+    }
+    return g_remix_pack.data();
+}
+
+bool g_remix_2d_dirty; // the device's WORLD / VIEW / PROJECTION hold a HUD draw's, not the game's
+uint32_t g_remix_2d_draws, g_remix_2d_skipped;
+
+// Set up a HUD draw: no vertex shader, WORLD = VIEW = identity and an orthographic PROJECTION that does the
+// program's position arithmetic and the translated shaders' screen-to-clip step (nv2a_vsh.cpp: (pos - vpOffset) /
+// vpScale; w cancels), no depth write. The game's pixel shader stays. False: draw it with its shader.
+bool remix_begin_2d(IDirect3DDevice9 *d, VertexShader *vs)
+{
+    if (vs->remix_kind != 3 || !g_cfg.remix_hud) return false;
+    for (int s = 0; s < 4; s++)
+        if (is_render_target_texture(g_tex_sent[s])) { // a pass over the rendered frame, not HUD
+            g_remix_2d_skipped++;
+            return false;
+        }
+    float k[4], o[4];
+    host_viewport_transform(k, o);
+    D3DMATRIX proj = {};
+    for (int i = 0; i < 3; i++) {
+        float a = vs->remix2d_a == 127 ? 1.0f : g_st.vs_constants[96 + vs->remix2d_a][i];
+        float b = vs->remix2d_b == 127 ? 0.0f : g_st.vs_constants[96 + vs->remix2d_b][i];
+        if (k[i] == 0.0f) continue; // a zero depth range: z = 0
+        proj.m[i][i] = a / k[i];
+        proj.m[3][i] = (b - o[i]) / k[i];
+    }
+    proj.m[3][3] = 1.0f;
+    D3DMATRIX ident = {};
+    ident._11 = ident._22 = ident._33 = ident._44 = 1.0f;
+    set_vs(d, nullptr);
+    d->SetTransform(D3DTS_WORLD, &ident);
+    d->SetTransform(D3DTS_VIEW, &ident);
+    d->SetTransform(D3DTS_PROJECTION, &proj);
+    g_remix_2d_dirty = true;
+    d->SetRenderState(D3DRS_LIGHTING, FALSE);
+    d->SetRenderState(D3DRS_FOGENABLE, FALSE);
+    d->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+    g_rs_valid[XRS_LIGHTING] = g_rs_valid[XRS_FOGENABLE] = g_rs_valid[XRS_ZWRITEENABLE] = false;
+    apply_fvf_texture_scale(d);
+    for (int s = 0; s < 4; s++) { // stage s reads texture coordinate set s (TEXCOORDs), as oTs fed it
+        d->SetTextureStageState(s, D3DTSS_TEXCOORDINDEX, s);
+        g_ts_valid[s][28] = false;
+    }
+    g_remix_2d_draws++;
     return true;
 }
 
@@ -1336,11 +1522,12 @@ void remix_count_frame()
     uint32_t f = g_frame_count.load();
     if (f == g_remix_frame_logged) return;
     if (g_remix_frame_logged != ~0u && f % 600 == 0 && (g_remix_draws || g_remix_shader_draws))
-        logf("[remix] frame %u: %u draws fixed-function (%u sky, sky buffers rewritten %u times since the last line), %u on shaders",
-             f, g_remix_draws, g_remix_sky_draws, g_sky_uploads, g_remix_shader_draws);
+        logf("[remix] frame %u: %u draws fixed-function (%u sky, sky buffers rewritten %u times since the last line), %u HUD (%u "
+             "passes over the frame left on shaders), %u on shaders",
+             f, g_remix_draws, g_remix_sky_draws, g_sky_uploads, g_remix_2d_draws, g_remix_2d_skipped, g_remix_shader_draws);
     if (f % 600 == 0) g_sky_uploads = 0;
     g_remix_frame_logged = f;
-    g_remix_draws = g_remix_shader_draws = g_remix_sky_draws = 0;
+    g_remix_draws = g_remix_shader_draws = g_remix_sky_draws = g_remix_2d_draws = g_remix_2d_skipped = 0;
 }
 
 // remix_ok: false where the vertices are not laid out by convert_vertices (immediate mode)
@@ -1360,6 +1547,12 @@ bool begin_draw(DrawCtx &ctx, bool remix_ok = true)
     uint32_t h = g_st.vertex_shader;
     if (g_cfg.remix_mode) remix_count_frame();
     g_remix_sky_buffers = false;
+    if (g_remix_2d_dirty) { // the previous draw was HUD: the game's transforms back (Remix's camera reads them)
+        d->SetTransform(D3DTS_WORLD, &g_st.transforms[6]);
+        d->SetTransform(D3DTS_VIEW, &g_st.transforms[0]);
+        d->SetTransform(D3DTS_PROJECTION, &g_st.transforms[1]);
+        g_remix_2d_dirty = false;
+    }
     if (g_remix_sky_viewport) { // the previous draw was the sky
         set_viewport_depth(-1, -1);
         g_remix_sky_viewport = false;
@@ -1381,6 +1574,10 @@ bool begin_draw(DrawCtx &ctx, bool remix_ok = true)
             ctx.path = Path::Prog;
             ctx.vs = vs;
             ctx.remix = true;
+        } else if (g_cfg.remix_mode && remix_ok && remix_begin_2d(d, vs)) {
+            ctx.path = Path::Prog;
+            ctx.vs = vs;
+            ctx.remix2d = true;
         } else if (IDirect3DVertexShader9 *hv = vs_host_shader(vs)) {
             set_vs(d, hv);
             upload_vs_constants(d);
@@ -1408,6 +1605,10 @@ bool begin_draw(DrawCtx &ctx, bool remix_ok = true)
 // translated shader, or repacked with standard usages for a remix draw (*stride updated).
 const uint8_t *prog_vertices(const DrawCtx &ctx, uint32_t count, uint32_t *stride)
 {
+    if (ctx.remix2d) {
+        set_decl(host3d::dev(), remix2d_decl(ctx.vs));
+        return remix2d_pack(ctx.vs, count, *stride, stride);
+    }
     if (!ctx.remix) {
         set_decl(host3d::dev(), decl_for(ctx.vs));
         return (const uint8_t *)g_conv.data();

@@ -26,9 +26,11 @@ struct VertexShader {
     uint32_t program_type;        // 0x2078 normal, 0x6378 read/write, 0x7778 state
     IDirect3DVertexShader9 *host_vs; // translated program, or null (not translated yet)
     bool translate_failed;
-    uint8_t remix_kind;              // remix mode (draw.cpp): 0 not classified yet, 1 stays on its shader, 2 world x view x projection
+    uint8_t remix_kind;              // remix mode (draw.cpp): 0 not classified yet, 1 stays on its shader, 2 world x view x projection, 3 screen space (HUD)
     int8_t remix_row;                // remix mode: Xbox constant of the matrix's first row (c-86, c16...)
     uint8_t remix_flags;             // remix mode: 1 colour from v3, 2 oT0 = v9 + c-70 (scrolling), 4 oD0 a constant, 0x80 logged as sky
+    int8_t remix2d_a, remix2d_b;     // remix HUD (kind 3): oPos.xyz = v0 * c[a] + c[b] (127: none, i.e. 1 / 0)
+    uint8_t remix2d_src[5];          // remix HUD: v register copied to oD0, oT0..oT3 (0xFF: not written)
     int8_t remix_d0row;              // remix mode: oD0 = this constant (mov oD0, cN; flag 4), e.g. the sky's tint c35
 };
 constexpr uint32_t VSH_MAGIC = 0x48535658;
@@ -88,6 +90,7 @@ bool debug_frame_active();  // --debug-frame N: true while frame N is being buil
 void viewport_transform(float *scale, float *offset); // NV2A screen = clip / w * scale + offset
 void host_viewport_transform(float *scale, float *offset); // the same for the host viewport (undoing screen space)
 void set_viewport_depth(float min_z, float max_z); // remix sky draws (device.cpp); min_z < 0 restores
+bool is_render_target_texture(IDirect3DBaseTexture9 *t); // remix 2D draws (device.cpp)
 void update_viewport_constants();                     // c-38 / c-37 = viewport scale / offset
 
 } // namespace xd3d

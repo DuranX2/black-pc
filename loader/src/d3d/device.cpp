@@ -739,6 +739,23 @@ void __stdcall vblank_thread(void *)
 
 } // namespace
 
+// RTX Remix 2D draws (draw.cpp remix_begin_2d): whether a host texture holds rendered pixels (a render target, its
+// smoothed or snapshot copy, or a depth buffer read as colour). A screen-space draw that samples one is a
+// post-processing pass over the frame, not HUD: drawn as UI it would cover the path-traced picture.
+bool is_render_target_texture(IDirect3DBaseTexture9 *t)
+{
+    if (!t) return false;
+    for (auto &kv : g_rts)
+        if (kv.second.tex == t || kv.second.smooth == t) return true;
+    for (auto &kv : g_zs)
+        if (kv.second.tex == t) return true;
+    for (auto &kv : g_zviews)
+        if (kv.second == t) return true;
+    for (auto &kv : g_snapshots)
+        if (kv.second == t) return true;
+    return false;
+}
+
 // RTX Remix sky (draw.cpp remix_begin): the current viewport with its depth range replaced; min_z < 0 restores
 // the game's. Remix treats a draw whose viewport MinZ is at least rtx.skyMinZThreshold as sky.
 void set_viewport_depth(float min_z, float max_z)

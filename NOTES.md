@@ -570,3 +570,16 @@ MyMenu / the page timeline), key prompts, the effect probe.
   Still black: Remix 1.6 draws sky meshes itself (gpuResidentSceneRasterizeSky -> sky_mesh shaders) as albedo
   texture x vertex colour, reading the colour at the captured colour0 offset even when the draw has none. Sky
   draws now carry a colour: v3 if the program uses it, else its constant oD0 (c35 for BLACK's sky), else white.
+- **HUD (remix mode, `remix_hud = 1`):** Remix 1.6.1 rasterises a draw over the path-traced picture as UI when it
+  has no vertex shader, PROJECTION._44 == 1 (orthographic) and no depth write (D3D9Rtx::isRenderingUI), or uses
+  pre-transformed vertices with rtx.preTransformedVerticesIsUI = True (in rtx.conf). Screen-space programs
+  (positions in Xbox screen pixels: `mad oPos.xyz, v0, cA, r0` with r0 = cB, `add oPos.xyz, v0, cB`, `mul r2, v0, cA`
+  + `add oPos, r2, cB`, `mov oPos, v0`; colours and texture coordinates plain copies of inputs) are drawn with
+  WORLD = VIEW = identity and an orthographic PROJECTION = the program's arithmetic then the translator's
+  (pos - vpOffset) / vpScale, no depth write, the game's pixel shader kept. Draws sampling a render target
+  (post-processing passes over the frame) stay on their shaders (is_render_target_texture).
+  Tested: the HUD shows over the path-traced picture. rtx.preTransformedVerticesIsUI = True broke the level: Remix
+  injects the path-traced picture at the first UI draw of the frame, and draws after it are rasterised over it; the
+  game and the port draw pre-transformed full-screen quads early in the frame, so the old rasterised level covered
+  it. Left off (commented out in rtx.conf). The first-person gun (skinned, still on its shader) shows only in frames
+  where a HUD draw comes before it (weapon swap, reload).

@@ -88,6 +88,7 @@ struct Config {
     float lean_offset = 0.35f; // (--lean-angle, --lean-offset)
     bool fast_menus = false;   // menu animations twice as fast at 60 fps (fe/menu_speed.cpp; --fast-menus, PC SETTINGS)
     bool remix_effects = true; // remix mode: blended draws too, with vertex colours (remix_effects = 0: they stay on shaders)
+    bool remix_hud = true;     // remix mode: screen-space programs as orthographic fixed-function draws (Remix's UI)
     bool remix_mode = false;   // RTX Remix: world draws as fixed-function transforms (d3d/draw.cpp; --remix, remix_mode)
     bool key_prompts = true;   // hint text names the bound keys, not pad icons (fe/pages.cpp; --pad-prompts, key_prompts)
     bool reload_blur = true;   // the game's screen blur while reloading (reload_blur.cpp; --no-reload-blur, PC SETTINGS)
