@@ -739,6 +739,25 @@ void __stdcall vblank_thread(void *)
 
 } // namespace
 
+// RTX Remix sky (draw.cpp remix_begin): the current viewport with its depth range replaced; min_z < 0 restores
+// the game's. Remix treats a draw whose viewport MinZ is at least rtx.skyMinZThreshold as sky.
+void set_viewport_depth(float min_z, float max_z)
+{
+    if (min_z < 0) {
+        apply_viewport();
+        return;
+    }
+    D3DVIEWPORT9 vp = effective_viewport();
+    RECT r = host_rect(vp.X, vp.Y, vp.X + vp.Width, vp.Y + vp.Height);
+    vp.X = r.left;
+    vp.Y = r.top;
+    vp.Width = r.right - r.left;
+    vp.Height = r.bottom - r.top;
+    vp.MinZ = min_z;
+    vp.MaxZ = max_z;
+    host3d::dev()->SetViewport(&vp);
+}
+
 // Host render target texture for a texture the game samples (same memory and size), or null. A draw that
 // samples the target it renders into (BLACK's final colour pass reads the back buffer) gets a copy; one
 // copy per draw is shared by all stages.

@@ -550,3 +550,23 @@ MyMenu / the page timeline), key prompts, the effect probe.
   fallback light is a distant light from above), not a camera problem. With raytracing on, everything still on a
   shader (characters, gun, sky, HUD, effects) is not shown: next steps are UI texture tagging, the c16 programs,
   skinning, and blended draws with vertex colours.
+- **Round A (remix mode):** the classifier takes any matrix slot (`dp4 oPos.x..w, v0, cN..cN+3`, so the c16 programs
+  too), rejects programs that compute texture coordinate 0 (the environment-mapped 6850 type), and records
+  `oT0 = v9 + c-70` (scrolling: a stage-0 texture transform) and colour from v3. Blended draws go fixed-function too
+  (`remix_effects = 1`, the default in remix mode) with the vertex colour repacked as D3DCOLOR (Remix copies colour0
+  as B8G8R8A8) and texture x colour; opaque draws keep no colour (it is baked lighting there). The first-person gun
+  and hands are skinned (FOV 70 means no view-model scale), so they come with characters in round B.
+- **Sky:** with a sun (fallback distant light) everything went black again: the sky dome, path-traced as geometry
+  once its c16 programs went fixed-function, is a shell round the level. Tagging sky textures in Remix's menu did
+  not work for the user (nothing highlights). The port now finds the sky itself (its world translation is the
+  camera position, from inverse VIEW) and draws it with the viewport depth range 1-1 and ZFUNC LESSEQUAL: Remix
+  treats MinZ >= rtx.skyMinZThreshold (default 1) as sky. 0.99 would have been ~10 m with this depth buffer.
+  The sky then showed black: its combiner is t1 x v0 (rgb inputs 0xc9c40000), oT1 = v10 (+ c0.w scroll on x),
+  oD0 = c35 (a tint). Remix rasterises sky draws with the draw's own fixed-function state into its sky matte, and
+  takes as colour texture the first stage that samples one (with that stage's TEXCOORDINDEX). The remix path now
+  reads combiner stage 0's RGB inputs for the texture register (t0 / t1) and whether v0 is used: for t1, stage 0
+  passes the colour and stage 1 samples with texture coordinate set 1 (v10); a constant oD0 (`mov oD0, cN`) goes in
+  TEXTUREFACTOR. The cloud scroll on oT1 is not applied yet.
+  Still black: Remix 1.6 draws sky meshes itself (gpuResidentSceneRasterizeSky -> sky_mesh shaders) as albedo
+  texture x vertex colour, reading the colour at the captured colour0 offset even when the draw has none. Sky
+  draws now carry a colour: v3 if the program uses it, else its constant oD0 (c35 for BLACK's sky), else white.

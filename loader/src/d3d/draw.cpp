@@ -654,6 +654,7 @@ struct DrawCtx {
     uint32_t fvf = 0;
     VertexShader *vs = nullptr;
     bool remix = false; // drawn fixed-function for RTX Remix (remix_begin)
+    bool remix_colour = false; // with vertex colours (blended)
 };
 
 // --debug-draws N: describe the first N draws (vertex data, constants, key states).
@@ -960,55 +961,170 @@ bool g_remix_world_dirty;  // the device's WORLD holds a remix draw's matrix, no
 uint32_t g_remix_draws, g_remix_shader_draws, g_remix_frame_logged = ~0u;
 D3DMATRIX g_remix_vp_key[2];
 M4d g_remix_vp_inv, g_remix_vp;
+double g_remix_cam[3]; // camera position: inverse VIEW's translation
+bool g_remix_sky_viewport; // the host viewport has the sky's depth range (set_viewport_depth)
+uint32_t g_remix_sky_draws;
 uint32_t g_remix_mismatch;
 bool g_remix_vp_ok, g_remix_vp_valid;
-std::unordered_map<const VertexShader *, IDirect3DVertexDeclaration9 *> g_remix_decls;
 
+// Classify a program from its disassembly: position = v0 times four consecutive constants (any slot: c-86 for the
+// world, c16 for others), no address register (skinning, instancing), and texture coordinate 0 not computed (from
+// v9 or not written; an environment-mapped program computes it and stays on its shader). Flags: colour from v3, oT0 = v9 + c-70.
 bool remix_rigid(VertexShader *vs)
 {
     if (!vs->remix_kind) {
         bool rigid = false;
-        if (vs->program) {
-            std::string dis = vsh_disasm(vs->program, vs->program_insts);
-            rigid = dis.find("arl ") == std::string::npos;
-            for (const char *row : {"dp4 oPos.x, v0, c-86", "dp4 oPos.y, v0, c-85", "dp4 oPos.z, v0, c-84", "dp4 oPos.w, v0, c-83"})
-                rigid = rigid && dis.find(row) != std::string::npos;
+        int row = 0;
+        std::string dis = vs->program ? vsh_disasm(vs->program, vs->program_insts) : std::string();
+        size_t at = dis.find("dp4 oPos.x, v0, c");
+        if (at != std::string::npos && dis.find("arl ") == std::string::npos) {
+            row = atoi(dis.c_str() + at + 17);
+            rigid = row >= -96 && row <= 92;
+            const char comp[3] = {'y', 'z', 'w'};
+            for (int k = 0; k < 3 && rigid; k++) {
+                char want[40];
+                snprintf(want, sizeof want, "dp4 oPos.%c, v0, c%d", comp[k], row + 1 + k);
+                rigid = dis.find(want) != std::string::npos;
+            }
         }
+        bool uv = false, uv_computed = false;
+        uint8_t flags = 0;
+        size_t pos = 0;
+        while (rigid && pos < dis.size()) { // lines "N: op dst, src, src  +  op dst, src  (final)"
+            size_t nl = dis.find('\n', pos);
+            std::string line = dis.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+            pos = nl == std::string::npos ? dis.size() : nl + 1;
+            size_t colon = line.find(": ");
+            if (colon == std::string::npos) continue;
+            line = line.substr(colon + 2);
+            size_t fin = line.find("   (final)");
+            if (fin != std::string::npos) line.erase(fin);
+            for (size_t part = 0; part != std::string::npos;) { // the two paired units
+                size_t plus = line.find("  +  ", part);
+                std::string ins = line.substr(part, plus == std::string::npos ? std::string::npos : plus - part);
+                part = plus == std::string::npos ? std::string::npos : plus + 5;
+                size_t sp = ins.find(' '), comma = ins.find(',');
+                if (sp == std::string::npos || comma == std::string::npos || comma < sp) continue;
+                std::string op = ins.substr(0, sp), dst = ins.substr(sp + 1, comma - sp - 1), src = ins.substr(comma + 1);
+                while (!src.empty() && src[0] == ' ') src.erase(0, 1);
+                if (dst.compare(0, 3, "oT0") == 0 && dst != "oT0.zw") {
+                    if (op == "mov" && src == "v9") uv = true;
+                    else if (op == "add" && src == "v9, c-70") { uv = true; flags |= 2; }
+                    else uv_computed = true;
+                }
+                if (dst.compare(0, 3, "oD0") == 0 && src.find("v3") != std::string::npos) flags |= 1;
+                if (op == "mov" && dst == "oD0" && src.size() > 1 && src[0] == 'c') {
+                    flags |= 4;
+                    vs->remix_d0row = (int8_t)atoi(src.c_str() + 1);
+                }
+            }
+        }
+        uv = !uv_computed; // from v9, or not written (untextured): either way the declaration's v9 is right
         bool pos3 = false;
         for (uint32_t i = 0; i < vs->num_elements; i++)
             if (vs->elements[i].reg == 0 && vs->elements[i].stream == 0) pos3 = true;
-        rigid = rigid && pos3;
+        rigid = rigid && pos3 && uv;
         vs->remix_kind = rigid ? 2 : 1;
-        logf("[remix] shader %p: %s", vs, rigid ? "fixed-function (world x view x projection)" : "stays on its shader");
+        vs->remix_row = (int8_t)row;
+        vs->remix_flags = flags;
+        if (rigid)
+            logf("[remix] shader %p: fixed-function, matrix c%d%s%s", vs, row, flags & 1 ? ", colour v3" : "", flags & 2 ? ", scrolling uv" : "");
+        else
+            logf("[remix] shader %p: stays on its shader", vs);
     }
     return vs->remix_kind == 2;
 }
 
-// The converted vertices (16 bytes per declared element, draw.cpp convert_vertices) with standard usages:
-// v0 position, v2 normal, v9 / v10 the first two texture coordinates. Vertex colours (v3) are left out: the
-// fixed-function pipeline wants them as D3DCOLOR, and Remix lights the scene itself.
-IDirect3DVertexDeclaration9 *remix_decl(const VertexShader *vs)
+// The fixed-function vertex: position, normal (v2), colour (v3, D3DCOLOR: what Remix reads), uv0 (v9), uv1 (v10),
+// repacked from convert_vertices' float4 per element. Colour only for blended draws: on the world it is the
+// game's baked lighting, which Remix would multiply into the albedo.
+struct RemixLayout {
+    int src[5] = {-1, -1, -1, -1, -1}; // element index in the converted vertex: pos, normal, colour, uv0, uv1
+    int off[5] = {-1, -1, -1, -1, -1};
+    uint32_t stride = 0;
+};
+
+RemixLayout remix_layout(const VertexShader *vs, bool colour)
 {
-    IDirect3DVertexDeclaration9 *&d = g_remix_decls[vs];
-    if (d) return d;
-    D3DVERTEXELEMENT9 el[8];
-    int n = 0;
-    for (uint32_t i = 0; i < vs->num_elements && n < 7; i++) {
-        WORD off = (WORD)(16 * i);
-        switch (vs->elements[i].reg) {
-        case 0: el[n++] = {0, off, D3DDECLTYPE_FLOAT3, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0}; break;
-        case 2: el[n++] = {0, off, D3DDECLTYPE_FLOAT3, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_NORMAL, 0}; break;
-        case 9: el[n++] = {0, off, D3DDECLTYPE_FLOAT2, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 0}; break;
-        case 10: el[n++] = {0, off, D3DDECLTYPE_FLOAT2, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 1}; break;
+    RemixLayout l;
+    const uint8_t regs[5] = {0, 2, 3, 9, 10};
+    const uint32_t size[5] = {12, 12, 4, 8, 8};
+    for (int k = 0; k < 5; k++) {
+        if (k == 2 && !colour) continue;
+        for (uint32_t i = 0; i < vs->num_elements; i++)
+            if (vs->elements[i].reg == regs[k]) {
+                l.src[k] = (int)i;
+                break;
+            }
+        if (l.src[k] >= 0 || k == 2) { // a colour without v3 is a constant (g_remix_const_colour)
+            l.off[k] = (int)l.stride;
+            l.stride += size[k];
         }
     }
+    return l;
+}
+
+std::unordered_map<uintptr_t, IDirect3DVertexDeclaration9 *> g_remix_decls;
+std::vector<uint8_t> g_remix_pack;
+// The colour written for every vertex of a remix draw instead of v3 (when g_remix_colour_v3 is false): the sky's
+// constant tint. Remix 1.6 draws sky meshes with its own shader as texture x vertex colour, so a sky without a
+// colour (it reads whatever is at the colour's offset) came out black.
+DWORD g_remix_const_colour = 0xFFFFFFFF;
+int g_remix_sky_reports; // sky draws described in the log so far (remix_sky_report), up to 3
+bool g_remix_sky_report_verts; // prog_vertices: describe the packed vertices of this (sky) draw
+// This draw is the sky: draw_up / draw_indexed_up give it real vertex and index buffers. Remix 1.6.1 draws a sky
+// draw again into its sky matte and probe (rasterizeSky) with the vertex buffer bound at that point; a
+// DrawPrimitiveUP's data is not bound there, and the sky came out black (ray tracing copies the geometry, so the
+// world was unaffected).
+bool g_remix_sky_buffers;
+uint32_t g_sky_uploads; // sky buffer rewrites (sky_buffer_draw), in the frame log line
+bool g_remix_colour_v3 = true;
+
+IDirect3DVertexDeclaration9 *remix_decl(const VertexShader *vs, bool colour)
+{
+    IDirect3DVertexDeclaration9 *&d = g_remix_decls[(uintptr_t)vs * 2 + (colour ? 1 : 0)];
+    if (d) return d;
+    RemixLayout l = remix_layout(vs, colour);
+    const BYTE type[5] = {D3DDECLTYPE_FLOAT3, D3DDECLTYPE_FLOAT3, D3DDECLTYPE_D3DCOLOR, D3DDECLTYPE_FLOAT2, D3DDECLTYPE_FLOAT2};
+    const BYTE usage[5] = {D3DDECLUSAGE_POSITION, D3DDECLUSAGE_NORMAL, D3DDECLUSAGE_COLOR, D3DDECLUSAGE_TEXCOORD, D3DDECLUSAGE_TEXCOORD};
+    const BYTE index[5] = {0, 0, 0, 0, 1};
+    D3DVERTEXELEMENT9 el[6];
+    int n = 0;
+    for (int k = 0; k < 5; k++)
+        if (l.off[k] >= 0) el[n++] = {0, (WORD)l.off[k], type[k], D3DDECLMETHOD_DEFAULT, usage[k], index[k]};
     el[n] = D3DDECL_END();
     if (FAILED(host3d::dev()->CreateVertexDeclaration(el, &d))) logf("[remix] CreateVertexDeclaration failed for shader %p", vs);
     return d;
 }
 
+// Repack `count` converted vertices (g_conv, conv_stride bytes each) for a remix draw; returns the data, *stride set.
+const uint8_t *remix_pack(const VertexShader *vs, bool colour, uint32_t count, uint32_t conv_stride, uint32_t *stride)
+{
+    RemixLayout l = remix_layout(vs, colour);
+    *stride = l.stride;
+    if (g_remix_pack.size() < (size_t)count * l.stride) g_remix_pack.resize((size_t)count * l.stride);
+    const uint8_t *src = (const uint8_t *)g_conv.data();
+    uint8_t *dst = g_remix_pack.data();
+    for (uint32_t v = 0; v < count; v++, src += conv_stride, dst += l.stride) {
+        for (int k = 0; k < 5; k++) {
+            if (l.off[k] < 0) continue;
+            const float *f = l.src[k] >= 0 ? (const float *)(src + 16 * l.src[k]) : nullptr;
+            if (k == 2 && (l.src[k] < 0 || !g_remix_colour_v3)) {
+                memcpy(dst + l.off[k], &g_remix_const_colour, 4);
+            } else if (k == 2) {
+                auto b = [](float x) { return (uint32_t)lroundf((x < 0 ? 0 : x > 1 ? 1 : x) * 255.0f); };
+                uint32_t c = b(f[3]) << 24 | b(f[0]) << 16 | b(f[1]) << 8 | b(f[2]);
+                memcpy(dst + l.off[k], &c, 4);
+            } else {
+                memcpy(dst + l.off[k], f, k < 2 ? 12 : 8);
+            }
+        }
+    }
+    return g_remix_pack.data();
+}
+
 // The world matrix of the current draw, or false (then the draw stays on its shader).
-bool remix_world(D3DMATRIX &out)
+bool remix_world(const VertexShader *vs, D3DMATRIX &out)
 {
     const D3DMATRIX &v = g_st.transforms[0], &p = g_st.transforms[1];
     if (!g_remix_vp_valid || memcmp(&g_remix_vp_key[0], &v, sizeof v) || memcmp(&g_remix_vp_key[1], &p, sizeof p)) {
@@ -1023,13 +1139,16 @@ bool remix_world(D3DMATRIX &out)
         M4d vq = g_remix_vp;
         for (int i = 0; i < 4; i++) vq.m[i][2] = v.m[i][3];
         g_remix_vp_ok = invert(vq, g_remix_vp_inv);
+        M4d vi;
+        if (invert(from_d3d(v), vi))
+            for (int k = 0; k < 3; k++) g_remix_cam[k] = vi.m[3][k];
         static int noted;
         if (!g_remix_vp_ok && noted++ < 5) logf("[remix] VIEW x PROJECTION cannot be inverted (not set by the game yet?)");
     }
     if (!g_remix_vp_ok) return false;
     // dp4 oPos.j, v0, c[-86 + j]: row vector v times a matrix whose column j is that constant.
     M4d wvp;
-    const float(*c)[4] = &g_st.vs_constants[96 - 86];
+    const float(*c)[4] = &g_st.vs_constants[96 + vs->remix_row];
     for (int i = 0; i < 4; i++)
         for (int j = 0; j < 4; j++) wvp.m[i][j] = j == 2 ? (i == 3 ? 1.0 : 0.0) : c[j][i];
     M4d w = mul(wvp, g_remix_vp_inv);
@@ -1045,7 +1164,7 @@ bool remix_world(D3DMATRIX &out)
         }
     if (!(err <= 1e-3 * scale)) {
         if (g_remix_mismatch++ < 10)
-            logf("[remix] draw left on its shader: its matrix is not world x VIEW x PROJECTION (error %.3g of %.3g)", err, scale);
+            logf("[remix] shader %p draw left on its shader: c%d is not world x VIEW x PROJECTION (error %.3g of %.3g)", vs, vs->remix_row, err, scale);
         return false;
     }
     for (int i = 0; i < 4; i++)
@@ -1056,40 +1175,155 @@ bool remix_world(D3DMATRIX &out)
     return true;
 }
 
+// Diagnostics: what a sky draw hands Remix (textures, combiner, colour). The vertices follow from prog_vertices.
+void remix_sky_report(const VertexShader *vs, int stage, DWORD op, bool tint)
+{
+    const uint32_t *rs = render_state();
+    logf("[remix] sky report %d (frame %u): shader %p, ps 0x%x, rgb inputs 0x%08x out 0x%08x, combiners 0x%x, texmodes 0x%x",
+         g_remix_sky_reports, g_frame_count.load(), vs, g_st.pixel_shader, rs[XRS_PSRGBINPUTS0], rs[XRS_PSRGBOUTPUTS0],
+         rs[XRS_PSCOMBINERCOUNT], rs[XRS_PSTEXTUREMODES]);
+    for (int s = 0; s < 4; s++) {
+        IDirect3DBaseTexture9 *t = g_tex_sent[s];
+        if (!t) {
+            logf("[remix]   stage %d: no texture", s);
+            continue;
+        }
+        D3DSURFACE_DESC desc = {};
+        if (t->GetType() == D3DRTYPE_TEXTURE) ((IDirect3DTexture9 *)t)->GetLevelDesc(0, &desc);
+        logf("[remix]   stage %d: texture %p type %d, %ux%u format %d, %lu levels", s, t, (int)t->GetType(), desc.Width,
+             desc.Height, (int)desc.Format, t->GetLevelCount());
+    }
+    logf("[remix]   albedo stage %d, op %lu, tint %d, colour from %s 0x%08lx, d0 c%d = %g %g %g %g", stage, op, tint ? 1 : 0,
+         g_remix_colour_v3 ? "v3" : "constant", g_remix_const_colour, vs->remix_d0row,
+         g_st.vs_constants[96 + vs->remix_d0row][0], g_st.vs_constants[96 + vs->remix_d0row][1],
+         g_st.vs_constants[96 + vs->remix_d0row][2], g_st.vs_constants[96 + vs->remix_d0row][3]);
+    logf("[remix]   z %u func 0x%x write %u | blend %u 0x%x/0x%x | atest %u func 0x%x ref %u | cull 0x%x | cwrite 0x%x", rs[XRS_ZENABLE],
+         rs[XRS_ZFUNC], rs[XRS_ZWRITEENABLE], rs[XRS_ALPHABLENDENABLE], rs[XRS_SRCBLEND], rs[XRS_DESTBLEND],
+         rs[XRS_ALPHATESTENABLE], rs[XRS_ALPHAFUNC], rs[XRS_ALPHAREF], rs[XRS_CULLMODE], rs[XRS_COLORWRITEENABLE]);
+    std::string el;
+    for (uint32_t i = 0; i < vs->num_elements; i++) {
+        char b[32];
+        snprintf(b, sizeof b, " v%u:%02x", vs->elements[i].reg, vs->elements[i].xtype);
+        el += b;
+    }
+    logf("[remix]   declared elements:%s", el.c_str());
+}
+
 // Set up a fixed-function draw for `vs` (after the shader path's own setup in begin_draw). False: draw it with
 // the shader as usual.
-bool remix_begin(IDirect3DDevice9 *d, VertexShader *vs, bool game_ps)
+bool remix_begin(IDirect3DDevice9 *d, VertexShader *vs, bool game_ps, bool *colour)
 {
     if (!remix_rigid(vs) || fov_viewmodel_scale() != 1.0f) return false;
-    // Blended draws (light beams, smoke, glass) need the game's pixel shader and vertex colours; without them
-    // a light beam came out as a solid white sheet. They stay on their shaders for now.
-    if (render_state()[XRS_ALPHABLENDENABLE]) return false;
+    // Blended draws (light beams, smoke, glass) need their vertex colours: without them a light beam came out as a
+    // solid white sheet. They get texture x vertex colour (remix_effects = 0: they stay on their shaders).
+    bool blended = render_state()[XRS_ALPHABLENDENABLE] != 0;
+    if (blended && !g_cfg.remix_effects) return false;
+    *colour = blended && (vs->remix_flags & 1);
+    g_remix_colour_v3 = true;
     D3DMATRIX world;
-    if (!remix_world(world)) return false;
+    if (!remix_world(vs, world)) return false;
     set_vs(d, nullptr);
     set_ps(d, nullptr);
     d->SetTransform(D3DTS_WORLD, &world);
+    // The sky dome is placed at the camera every frame (no level geometry is). Path-traced as geometry it is a
+    // shell round the level that no sunlight gets through. With the viewport's depth range at 1-1 (the far plane:
+    // behind everything, as a sky is anyway; 0.99 would be ~10 m away with this depth) Remix takes it as sky
+    // (MinZ >= rtx.skyMinZThreshold, default 1) and draws it as the backdrop and sky light. Its depth test
+    // passes at 1 (LESSEQUAL), so it still shows with raytracing off.
+    double dx = world._41 - g_remix_cam[0], dy = world._42 - g_remix_cam[1], dz = world._43 - g_remix_cam[2];
+    bool sky = dx * dx + dy * dy + dz * dz < 0.01 * 0.01;
+    g_remix_sky_buffers = sky;
+    if (sky) {
+        // Remix's sky shader multiplies by the vertex colour: v3, the program's constant oD0 (the tint), or white.
+        *colour = true;
+        g_remix_colour_v3 = (vs->remix_flags & 1) != 0;
+        g_remix_const_colour = 0xFFFFFFFF;
+        if (!g_remix_colour_v3 && (vs->remix_flags & 4)) {
+            const float *c = g_st.vs_constants[96 + vs->remix_d0row];
+            auto b = [](float x) { return (DWORD)lroundf((x < 0 ? 0 : x > 1 ? 1 : x) * 255.0f); };
+            g_remix_const_colour = 0xFF000000u | b(c[0]) << 16 | b(c[1]) << 8 | b(c[2]);
+        }
+        set_viewport_depth(1.0f, 1.0f);
+        d->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+        g_rs_valid[XRS_ZFUNC] = false;
+        g_remix_sky_viewport = true;
+        g_remix_sky_draws++;
+        if (!(vs->remix_flags & 0x80)) {
+            vs->remix_flags |= 0x80;
+            logf("[remix] shader %p: sky (placed at the camera)", vs);
+        }
+    }
     g_remix_world_dirty = true;
     d->SetRenderState(D3DRS_LIGHTING, FALSE);
     d->SetRenderState(D3DRS_FOGENABLE, FALSE);
     g_rs_valid[XRS_LIGHTING] = g_rs_valid[XRS_FOGENABLE] = false; // the next draw sends the game's values again
     apply_fvf_texture_scale(d);
+    if (vs->remix_flags & 2) { // oT0 = v9 + c-70 (scrolling textures), times the linear-texture scale
+        float sx, sy;
+        linear_texture_scale(0, &sx, &sy);
+        const float *o = g_st.vs_constants[96 - 70];
+        D3DMATRIX m = {};
+        m._11 = sx;
+        m._22 = sy;
+        m._31 = o[0] * sx;
+        m._32 = o[1] * sy;
+        m._33 = m._44 = 1.0f;
+        d->SetTransform(D3DTS_TEXTURE0, &m);
+        d->SetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_COUNT2);
+    }
     if (game_ps) {
-        // The game's pixel shader (register combiners) is replaced by stage 0's texture, the material's albedo
-        // for Remix. Without vertex colours and lighting the diffuse colour is white.
-        bool tex = g_tex_sent[0] != nullptr;
-        d->SetTextureStageState(0, D3DTSS_COLOROP, tex ? D3DTOP_SELECTARG1 : D3DTOP_SELECTARG2);
-        d->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
-        d->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
-        d->SetTextureStageState(0, D3DTSS_ALPHAOP, tex ? D3DTOP_SELECTARG1 : D3DTOP_SELECTARG2);
-        d->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
-        d->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
-        d->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, 0);
-        d->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
-        d->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
-        for (int s = 0; s < 2; s++) {
-            for (int t = 12; t < 21; t++) g_ts_valid[s][t] = false;
+        // The game's pixel shader (register combiners) is replaced by its colour texture, the material's albedo for
+        // Remix, times the vertex colour on blended draws (without colours and lighting diffuse is white). The
+        // texture is the first t0-t3 that combiner stage 0's RGB inputs (A B C D, one byte each) read: t0 for the
+        // world, t1 for the sky (its clouds, with oT1 from v10). Remix takes the first stage that samples a texture
+        // and reads the texture coordinate set its TEXCOORDINDEX names, so for t1 stage 0 only passes the colour on
+        // and stage 1 samples with set 1 (v10, the declaration's TEXCOORD1).
+        const uint32_t *rs = render_state();
+        uint32_t in = rs[XRS_PSRGBINPUTS0];
+        int tex_reg = -1;
+        bool uses_v0 = false;
+        for (int k = 3; k >= 0; k--) {
+            uint32_t reg = (in >> (8 * k)) & 0xF;
+            if (reg >= 8 && reg <= 11 && tex_reg < 0) tex_reg = (int)reg - 8;
+            if (reg == 4) uses_v0 = true;
+        }
+        int stage = tex_reg == 1 ? 1 : 0; // t2 / t3 (not seen in the world programs) are treated as t0
+        // A constant oD0 goes in the texture factor (the sky has it as its vertex colour instead).
+        bool tint = uses_v0 && (vs->remix_flags & 4) && !sky;
+        if (tint) {
+            const float *c = g_st.vs_constants[96 + vs->remix_d0row];
+            auto b = [](float x) { return (DWORD)lroundf((x < 0 ? 0 : x > 1 ? 1 : x) * 255.0f); };
+            d->SetRenderState(D3DRS_TEXTUREFACTOR, b(c[3]) << 24 | b(c[0]) << 16 | b(c[1]) << 8 | b(c[2]));
+            g_rs_valid[XRS_TEXTUREFACTOR] = false;
+        }
+        DWORD base = tint ? D3DTA_TFACTOR : D3DTA_DIFFUSE; // the colour without the texture
+        bool tex = g_tex_sent[stage] != nullptr;
+        DWORD op = !tex ? D3DTOP_SELECTARG2 : (*colour || tint) ? D3DTOP_MODULATE : D3DTOP_SELECTARG1;
+        if (stage == 1) {
+            d->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+            d->SetTextureStageState(0, D3DTSS_COLORARG1, base);
+            d->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+            d->SetTextureStageState(0, D3DTSS_ALPHAARG1, base);
+            d->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, 0);
+            base = D3DTA_CURRENT;
+        }
+        d->SetTextureStageState(stage, D3DTSS_COLOROP, op);
+        d->SetTextureStageState(stage, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+        d->SetTextureStageState(stage, D3DTSS_COLORARG2, base);
+        d->SetTextureStageState(stage, D3DTSS_ALPHAOP, op);
+        d->SetTextureStageState(stage, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+        d->SetTextureStageState(stage, D3DTSS_ALPHAARG2, base);
+        d->SetTextureStageState(stage, D3DTSS_TEXCOORDINDEX, stage);
+        d->SetTextureStageState(stage + 1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+        d->SetTextureStageState(stage + 1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+        for (int s = 0; s <= stage + 1; s++) {
+            for (int t = 12; t < 22; t++) g_ts_valid[s][t] = false;
             g_ts_valid[s][28] = false;
+        }
+        if (sky && g_remix_sky_reports < 3 && (g_remix_sky_reports == 0 || g_frame_count.load() % 600 == 0)) {
+            remix_sky_report(vs, stage, op, tint);
+            g_remix_sky_reports++;
+            g_remix_sky_report_verts = true;
         }
     }
     g_remix_draws++;
@@ -1102,9 +1336,11 @@ void remix_count_frame()
     uint32_t f = g_frame_count.load();
     if (f == g_remix_frame_logged) return;
     if (g_remix_frame_logged != ~0u && f % 600 == 0 && (g_remix_draws || g_remix_shader_draws))
-        logf("[remix] frame %u: %u draws fixed-function, %u on shaders", f, g_remix_draws, g_remix_shader_draws);
+        logf("[remix] frame %u: %u draws fixed-function (%u sky, sky buffers rewritten %u times since the last line), %u on shaders",
+             f, g_remix_draws, g_remix_sky_draws, g_sky_uploads, g_remix_shader_draws);
+    if (f % 600 == 0) g_sky_uploads = 0;
     g_remix_frame_logged = f;
-    g_remix_draws = g_remix_shader_draws = 0;
+    g_remix_draws = g_remix_shader_draws = g_remix_sky_draws = 0;
 }
 
 // remix_ok: false where the vertices are not laid out by convert_vertices (immediate mode)
@@ -1123,6 +1359,11 @@ bool begin_draw(DrawCtx &ctx, bool remix_ok = true)
     else if (ps) apply_pixel_shader_fallback(d);
     uint32_t h = g_st.vertex_shader;
     if (g_cfg.remix_mode) remix_count_frame();
+    g_remix_sky_buffers = false;
+    if (g_remix_sky_viewport) { // the previous draw was the sky
+        set_viewport_depth(-1, -1);
+        g_remix_sky_viewport = false;
+    }
     if (vs_is_fvf(h)) {
         if (h) {
             if (g_remix_world_dirty) { // the game's own fixed-function draws use its WORLD
@@ -1136,7 +1377,7 @@ bool begin_draw(DrawCtx &ctx, bool remix_ok = true)
             ctx.fvf = h;
         }
     } else if (VertexShader *vs = vs_from_handle(h)) {
-        if (g_cfg.remix_mode && remix_ok && remix_begin(d, vs, ps)) {
+        if (g_cfg.remix_mode && remix_ok && remix_begin(d, vs, ps, &ctx.remix_colour)) {
             ctx.path = Path::Prog;
             ctx.vs = vs;
             ctx.remix = true;
@@ -1163,10 +1404,104 @@ bool begin_draw(DrawCtx &ctx, bool remix_ok = true)
     return true;
 }
 
+// A vertex-program draw's converted vertices (g_conv, *stride bytes each) and declaration: as they are for the
+// translated shader, or repacked with standard usages for a remix draw (*stride updated).
+const uint8_t *prog_vertices(const DrawCtx &ctx, uint32_t count, uint32_t *stride)
+{
+    if (!ctx.remix) {
+        set_decl(host3d::dev(), decl_for(ctx.vs));
+        return (const uint8_t *)g_conv.data();
+    }
+    set_decl(host3d::dev(), remix_decl(ctx.vs, ctx.remix_colour));
+    const uint8_t *data = remix_pack(ctx.vs, ctx.remix_colour, count, *stride, stride);
+    if (g_remix_sky_report_verts) {
+        g_remix_sky_report_verts = false;
+        RemixLayout l = remix_layout(ctx.vs, ctx.remix_colour);
+        logf("[remix]   %u vertices, stride %u, offsets pos %d normal %d colour %d uv0 %d uv1 %d", count, *stride, l.off[0], l.off[1],
+             l.off[2], l.off[3], l.off[4]);
+        for (uint32_t v = 0; v < count && v < 3; v++) {
+            const uint8_t *p = data + (size_t)v * *stride;
+            float pos[3] = {}, uv0[2] = {}, uv1[2] = {};
+            uint32_t col = 0;
+            if (l.off[0] >= 0) memcpy(pos, p + l.off[0], 12);
+            if (l.off[2] >= 0) memcpy(&col, p + l.off[2], 4);
+            if (l.off[3] >= 0) memcpy(uv0, p + l.off[3], 8);
+            if (l.off[4] >= 0) memcpy(uv1, p + l.off[4], 8);
+            logf("[remix]   vertex %u: pos %g %g %g colour 0x%08x uv0 %g %g uv1 %g %g", v, pos[0], pos[1], pos[2], col, uv0[0], uv0[1],
+                 uv1[0], uv1[1]);
+        }
+    }
+    return data;
+}
+
+// A remix sky draw (g_remix_sky_buffers) from managed vertex / index buffers (they survive device resets) instead of
+// the UP calls; stream 0 and the indices are unbound afterwards, as the UP calls leave them.
+IDirect3DVertexBuffer9 *g_sky_vb;
+IDirect3DIndexBuffer9 *g_sky_ib;
+UINT g_sky_vb_size, g_sky_ib_size;
+// What the buffers hold: the sky's vertices do not change from frame to frame (the camera moves, not the dome), and
+// rewriting a buffer the GPU may still be reading made the CPU wait for it every frame (60 -> ~25 fps under Remix).
+std::vector<uint8_t> g_sky_vb_data, g_sky_ib_data;
+
+bool sky_buffer_draw(D3DPRIMITIVETYPE type, UINT prims, UINT nverts, const void *verts, UINT stride, const uint16_t *idx, UINT nidx)
+{
+    IDirect3DDevice9 *d = host3d::dev();
+    UINT vbytes = nverts * stride, ibytes = nidx * 2;
+    if (vbytes > g_sky_vb_size) {
+        if (g_sky_vb) g_sky_vb->Release();
+        g_sky_vb = nullptr;
+        g_sky_vb_size = 0;
+        g_sky_vb_data.clear();
+        if (FAILED(d->CreateVertexBuffer(vbytes, D3DUSAGE_WRITEONLY, 0, D3DPOOL_MANAGED, &g_sky_vb, nullptr))) return false;
+        g_sky_vb_size = vbytes;
+    }
+    if (ibytes > g_sky_ib_size) {
+        if (g_sky_ib) g_sky_ib->Release();
+        g_sky_ib = nullptr;
+        g_sky_ib_size = 0;
+        g_sky_ib_data.clear();
+        if (FAILED(d->CreateIndexBuffer(ibytes, D3DUSAGE_WRITEONLY, D3DFMT_INDEX16, D3DPOOL_MANAGED, &g_sky_ib, nullptr))) return false;
+        g_sky_ib_size = ibytes;
+    }
+    void *p = nullptr;
+    if (g_sky_vb_data.size() != vbytes || memcmp(g_sky_vb_data.data(), verts, vbytes)) {
+        if (FAILED(g_sky_vb->Lock(0, vbytes, &p, 0))) return false;
+        memcpy(p, verts, vbytes);
+        g_sky_vb->Unlock();
+        g_sky_vb_data.assign((const uint8_t *)verts, (const uint8_t *)verts + vbytes);
+        g_sky_uploads++;
+    }
+    if (nidx && (g_sky_ib_data.size() != ibytes || memcmp(g_sky_ib_data.data(), idx, ibytes))) {
+        if (FAILED(g_sky_ib->Lock(0, ibytes, &p, 0))) return false;
+        memcpy(p, idx, ibytes);
+        g_sky_ib->Unlock();
+        g_sky_ib_data.assign((const uint8_t *)idx, (const uint8_t *)idx + ibytes);
+        g_sky_uploads++;
+    }
+    d->SetStreamSource(0, g_sky_vb, 0, stride);
+    if (nidx) {
+        d->SetIndices(g_sky_ib);
+        d->DrawIndexedPrimitive(type, 0, 0, nverts, 0, prims);
+        d->SetIndices(nullptr);
+    } else {
+        d->DrawPrimitive(type, 0, prims);
+    }
+    d->SetStreamSource(0, nullptr, 0, 0);
+    static bool noted;
+    if (!noted) {
+        noted = true;
+        logf("[remix] sky drawn from vertex buffers (%u vertices, %u indices)", nverts, nidx);
+    }
+    return true;
+}
+
 void draw_up(uint32_t xprim, uint32_t verts, const void *data, uint32_t stride)
 {
     Prim p = conv_prim(xprim, verts);
     if (!p.count) return;
+    if (g_remix_sky_buffers &&
+        sky_buffer_draw(p.type, p.count, verts, data, stride, p.quads ? quad_indices(verts / 4) : nullptr, p.quads ? p.count * 3 : 0))
+        return;
     perf::add_draw(verts, verts * stride);
     IDirect3DDevice9 *d = host3d::dev();
     if (p.quads)
@@ -1204,6 +1539,9 @@ void draw_indexed_up(uint32_t xprim, uint32_t nidx, const uint16_t *idx, const v
         for (uint32_t i = 0; i < nidx; i++) g_tmp_indices[i] = idx[i] - base;
         idx = g_tmp_indices.data();
     }
+    if (g_remix_sky_buffers && sky_buffer_draw(p.type, p.count, mx - mn + 1, (const uint8_t *)verts + (size_t)mn * stride, stride, idx,
+                                               p.quads ? p.count * 3 : nidx))
+        return;
     host3d::dev()->DrawIndexedPrimitiveUP(p.type, 0, mx - mn + 1, p.count, idx, D3DFMT_INDEX16,
                                           (const uint8_t *)verts + (size_t)mn * stride, stride);
 }
@@ -1248,8 +1586,8 @@ void __stdcall D3DDevice_DrawVerticesUP(uint32_t PrimitiveType, uint32_t VertexC
     if (ctx.path == Path::Prog) {
         uint32_t stride = convert_vertices(ctx.vs, 0, VertexCount, (const uint8_t *)pVertexStreamZeroData, VertexStreamZeroStride);
         debug_draw("DrawVerticesUP", ctx, PrimitiveType, VertexCount, g_conv.data(), stride / 4);
-        set_decl(host3d::dev(), ctx.remix ? remix_decl(ctx.vs) : decl_for(ctx.vs));
-        draw_up(PrimitiveType, VertexCount, g_conv.data(), stride);
+        const uint8_t *data = prog_vertices(ctx, VertexCount, &stride);
+        draw_up(PrimitiveType, VertexCount, data, stride);
         return;
     }
     debug_draw("DrawVerticesUP", ctx, PrimitiveType, VertexCount, (const float *)pVertexStreamZeroData, VertexStreamZeroStride / 4);
@@ -1267,8 +1605,8 @@ void __stdcall D3DDevice_DrawVertices(uint32_t PrimitiveType, uint32_t StartVert
     if (ctx.path == Path::Prog) {
         uint32_t stride = convert_vertices(ctx.vs, StartVertex, VertexCount, nullptr, 0);
         debug_draw("DrawVertices", ctx, PrimitiveType, VertexCount, g_conv.data(), stride / 4);
-        set_decl(host3d::dev(), ctx.remix ? remix_decl(ctx.vs) : decl_for(ctx.vs));
-        draw_up(PrimitiveType, VertexCount, g_conv.data(), stride);
+        const uint8_t *data = prog_vertices(ctx, VertexCount, &stride);
+        draw_up(PrimitiveType, VertexCount, data, stride);
         return;
     }
     debug_draw("DrawVertices", ctx, PrimitiveType, VertexCount, nullptr, 0);
@@ -1329,9 +1667,9 @@ void __stdcall D3DDevice_DrawIndexedVertices(uint32_t PrimitiveType, uint32_t Ve
         debug_draw("DrawIndexedVertices", ctx, PrimitiveType, VertexCount, g_conv.data(), stride / 4);
         if (debug_frame_active() && !g_cfg.debug_frame_end) // single debug frames only (ranges stay fast)
             dump_packed_normal_geometry(ctx.vs, PrimitiveType, VertexCount, pIndexData, mn, mx);
-        set_decl(host3d::dev(), ctx.remix ? remix_decl(ctx.vs) : decl_for(ctx.vs));
+        const uint8_t *data = prog_vertices(ctx, mx - mn + 1, &stride);
         // indices refer to vertex 0: point the data "mn vertices before" the converted block
-        draw_indexed_up(PrimitiveType, VertexCount, pIndexData, (const uint8_t *)g_conv.data() - (size_t)mn * stride, stride);
+        draw_indexed_up(PrimitiveType, VertexCount, pIndexData, data - (size_t)mn * stride, stride);
         return;
     }
     const uint8_t *base = stream_data(0);
@@ -1420,8 +1758,8 @@ void draw_inline_array(uint32_t prim, const uint32_t *data, uint32_t dwords)
         if (!in_stride) return;
         uint32_t count = dwords * 4 / in_stride;
         uint32_t stride = convert_vertices(ctx.vs, 0, count, (const uint8_t *)data, in_stride);
-        set_decl(host3d::dev(), ctx.remix ? remix_decl(ctx.vs) : decl_for(ctx.vs));
-        draw_up(prim, count, g_conv.data(), stride);
+        const uint8_t *verts = prog_vertices(ctx, count, &stride);
+        draw_up(prim, count, verts, stride);
         return;
     }
     uint32_t stride = fvf_stride(ctx.fvf);

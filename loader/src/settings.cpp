@@ -76,6 +76,7 @@ void settings_load()
         else if (k == "autoaim") g_cfg.autoaim = v != 0;
         else if (k == "reloadblur") g_cfg.reload_blur = v != 0;
         else if (k == "remix_mode") g_cfg.remix_mode = v != 0;
+        else if (k == "remix_effects") g_cfg.remix_effects = v != 0;
         else if (k == "key_prompts") g_cfg.key_prompts = v != 0;
         else if (k == "fast_menus") g_cfg.fast_menus = v != 0;
         else if (k == "weapon_buffers_mb") g_cfg.buf_mb = (uint32_t)std::clamp((int)v, 0, 16);
@@ -119,6 +120,7 @@ void settings_save()
     fprintf(f, "reloadblur = %d\n", g_cfg.reload_blur ? 1 : 0);
     fprintf(f, "key_prompts = %d\n", g_cfg.key_prompts ? 1 : 0);
     fprintf(f, "remix_mode = %d\n", g_cfg.remix_mode ? 1 : 0);
+    fprintf(f, "remix_effects = %d\n", g_cfg.remix_effects ? 1 : 0);
     fprintf(f, "fast_menus = %d\n", g_cfg.fast_menus ? 1 : 0);
     fprintf(f, "weapon_buffers_mb = %u\n", g_cfg.buf_mb);
     fprintf(f, "lean_angle = %.1f\nlean_offset = %.3f\n", g_cfg.lean_angle, g_cfg.lean_offset);
