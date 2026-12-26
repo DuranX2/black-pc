@@ -29,6 +29,7 @@
 #include "d3d/compiler.h"
 #include "input/inspect.h"
 #include "kernel/xboxkrnl.h"
+#include "setup.h"
 #include "xbe.h"
 #include "xthread.h"
 
@@ -122,14 +123,18 @@ void usage()
            "  --perf-at S:D     record performance for D seconds from S seconds after the first frame (perf\\)\n"
            "  --timer-vblank    vblank from a 59.94 Hz timer instead of the display's refresh (default: follow a ~60 Hz display)\n"
            "  --force           run an XBE other than the known NTSC-U build\n"
+           "  --setup           choose the game again (disc image or folder) in the setup window\n"
            "  --buf-mb N        weapon-data buffers of N MB for modded weapon files (default 0 = the original 0.88 MB)\n"
            "  --verbose         print the whole log on the console too (default: startup, errors, exit; all in the log file)\n";
     if (g_console) fputs(kUsage, stdout);
     else if (!g_cfg.background) MessageBoxW(nullptr, widen(kUsage).c_str(), L"BLACK - command-line options", MB_OK);
 }
 
+std::string sha256_hex(const std::vector<uint8_t> &data);
+
 bool parse_args()
 {
+    bool force_setup = false;
     int argc = 0;
     wchar_t **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     std::wstring target;
@@ -355,17 +360,26 @@ bool parse_args()
             std::wstring v;
             if (!next(v)) return false;
             g_cfg.timeout_s = (unsigned)_wtoi(v.c_str());
-        } else if (a == L"--help" || a == L"-h" || a == L"/?") return false;
+        } else if (a == L"--setup") force_setup = true;
+        else if (a == L"--help" || a == L"-h" || a == L"/?") return false;
         else if (!a.empty() && a[0] == L'-') return false;
         else target = a;
     }
     LocalFree(argv);
-    if (target.empty()) target = L"game\\default.xbe";
     // The port keeps its own files beside black.exe (the release's port folder, next to game).
     wchar_t exe[MAX_PATH];
     DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
     std::wstring exe_path(exe, n);
     g_cfg.port_dir = exe_path.substr(0, exe_path.find_last_of(L"\\/"));
+    // No game on the command line: the folder the first-run setup chose (black.ini game_path), else game\ as before.
+    bool chosen = target.empty();
+    std::wstring setup_dir;
+    if (chosen && !force_setup) {
+        std::wstring saved = setup::saved_game_dir(g_cfg.port_dir);
+        if (!saved.empty() && GetFileAttributesW((saved + L"\\default.xbe").c_str()) != INVALID_FILE_ATTRIBUTES)
+            target = saved + L"\\default.xbe";
+    }
+    if (target.empty()) target = L"game\\default.xbe";
     // Started from a shortcut or another folder: if a relative game path is not found here, look for it
     // from black.exe's own folder upwards (port -> the folder with game; work\run -> work -> project root) and make
     // that folder current, so relative paths given on the command line (--hdd, --log) and notes\ resolve against it.
@@ -382,6 +396,19 @@ bool parse_args()
             }
         }
     }
+    // Still no game (a first start, or --setup): the setup window asks for the player's disc image or folder.
+    if (chosen && (force_setup || GetFileAttributesW(target.c_str()) == INVALID_FILE_ATTRIBUTES) && !g_cfg.background) {
+        setup::Verify verify = [](const std::vector<uint8_t> &xbe, std::string *hash) {
+            std::string h = sha256_hex(xbe);
+            if (hash) *hash = h;
+            return std::string(h == kKnownXbeSha256 ? "NTSC-U" : h == kPalXbeSha256 ? "PAL Europe" : "");
+        };
+        if (!setup::run(g_cfg.port_dir, verify, setup_dir)) {
+            g_cfg.setup_quit = true;
+            return false;
+        }
+        target = setup_dir + L"\\default.xbe";
+    }
     DWORD attr = GetFileAttributesW(target.c_str());
     if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) target += L"\\default.xbe";
     g_cfg.xbe_path = target;
@@ -390,6 +417,10 @@ bool parse_args()
     if (g_cfg.hdd_dir.empty()) g_cfg.hdd_dir = g_cfg.port_dir + L"\\savedata";
     if (g_cfg.log_path.empty()) g_cfg.log_path = g_cfg.port_dir + L"\\black.log";
     settings_load(); // black.ini in the port folder; flags given above keep their values
+    if (!setup_dir.empty()) { // remembered for the next start
+        g_cfg.game_path = setup_dir;
+        settings_save();
+    }
     if (g_cfg.symbols_path.empty() && GetFileAttributesW(L"notes\\functions.csv") != INVALID_FILE_ATTRIBUTES)
         g_cfg.symbols_path = L"notes\\functions.csv";
     return true;
@@ -474,6 +505,7 @@ void startup_error(const std::string &text)
 int run(void *reserve, unsigned reserve_size)
 {
     if (!parse_args()) {
+        if (g_cfg.setup_quit) return 0;
         usage();
         return 2;
     }

@@ -33,6 +33,7 @@ struct Row {
 };
 
 int g_screen = kMenu, g_focus, g_layout, g_frames = 26;
+int g_root_top; // the first group shown on the menu of groups (more groups than rows: it scrolls at its ends)
 std::vector<std::pair<int, int>> g_stack; // (screen, focused row) to go back to
 
 std::vector<pcset::Group> groups()
@@ -54,7 +55,7 @@ std::vector<Row> rows(std::wstring *title)
     auto gs = groups();
     if (g_screen == kMenu) {
         *title = L"PC SETTINGS";
-        for (int i = 0; i < (int)gs.size() && i < kRows; i++) out.push_back({Row::Link, i});
+        for (int i = 0; i + g_root_top < (int)gs.size() && i < kRows; i++) out.push_back({Row::Link, g_root_top + i});
     } else if (g_screen == kKeys) {
         *title = L"KEY BINDINGS";
         for (int i = 0; i < bindlist::kRows; i++) out.push_back({Row::Key, i});
@@ -94,6 +95,7 @@ void open(int bar_frames)
 {
     if (bar_frames >= 2 && bar_frames <= 255) g_frames = bar_frames;
     g_stack.clear();
+    g_root_top = 0;
     go(kMenu, 0);
     refresh();
 }
@@ -104,6 +106,13 @@ void row(int i, int id, bool moved)
     std::vector<Row> rs = rows(&title);
     if (i < 0 || i >= (int)rs.size()) return;
     const Row &r = rs[i];
+    int groups_n = (int)groups().size();
+    if (g_screen == kMenu && groups_n > kRows && !moved && (id == 1 || id == 2)) { // scroll at the ends
+        if (id == 1 && i == 0 && g_root_top > 0) g_root_top--;
+        else if (id == 2 && i == kRows - 1 && g_root_top < groups_n - kRows) g_root_top++;
+        refresh();
+        return;
+    }
     if (r.kind == Row::Key) bindlist::input(r.id, id, moved);
     else if (r.kind == Row::Link && id == 5) {
         g_stack.push_back({g_screen, i});
@@ -154,7 +163,8 @@ void refresh()
     std::wstring title;
     std::vector<Row> rs = rows(&title);
     int n = (int)rs.size();
-    bool wrap = g_screen != kKeys; // the key list scrolls at its ends instead
+    // the key list, and the menu of groups when they do not fit, scroll at their ends instead
+    bool wrap = g_screen != kKeys && !(g_screen == kMenu && (int)groups().size() > kRows);
     fe_var_set(fevar::kTitle, title);
     for (int i = 0; i < kRows; i++) {
         uint32_t state = 0;

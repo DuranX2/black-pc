@@ -3,6 +3,7 @@
 // was last sent).
 #include "d3d/draw.h"
 
+#include "d3d/blood_tex.h"
 #include "d3d/compiler.h"
 #include "d3d/device.h"
 #include "d3d/dispatch.h"
@@ -334,6 +335,38 @@ void fx_textures_rescan()
     logf("[fxtex] fx_textures: %zu replacement textures", found.size());
 }
 
+// Pixels (0xAARRGGBB, rows top to bottom) as a managed A8R8G8B8 texture with a full box-filtered mip chain, or null.
+IDirect3DTexture9 *texture_from_pixels(IDirect3DDevice9 *d, UINT w, UINT h, std::vector<uint32_t> px)
+{
+    IDirect3DTexture9 *t = nullptr;
+    if (FAILED(d->CreateTexture(w, h, 0, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &t, nullptr))) return nullptr;
+    for (DWORD lv = 0; lv < t->GetLevelCount(); lv++) {
+        D3DLOCKED_RECT lr;
+        if (FAILED(t->LockRect(lv, &lr, nullptr, 0))) break;
+        for (UINT y = 0; y < h; y++) memcpy((uint8_t *)lr.pBits + (size_t)y * lr.Pitch, &px[(size_t)y * w], w * 4);
+        t->UnlockRect(lv);
+        if (w == 1 && h == 1) break;
+        UINT nw = w > 1 ? w / 2 : 1, nh = h > 1 ? h / 2 : 1; // the next level: 2x2 averages (edges clamped)
+        std::vector<uint32_t> n((size_t)nw * nh);
+        for (UINT y = 0; y < nh; y++)
+            for (UINT x = 0; x < nw; x++) {
+                uint32_t sum[4] = {0, 0, 0, 0};
+                for (UINT k = 0; k < 4; k++) {
+                    UINT sx = std::min(w - 1, 2 * x + (k & 1)), sy = std::min(h - 1, 2 * y + (k >> 1));
+                    uint32_t c = px[(size_t)sy * w + sx];
+                    for (int b = 0; b < 4; b++) sum[b] += (c >> (8 * b)) & 0xFF;
+                }
+                uint32_t c = 0;
+                for (int b = 0; b < 4; b++) c |= ((sum[b] + 2) / 4) << (8 * b);
+                n[(size_t)y * nw + x] = c;
+            }
+        px.swap(n);
+        w = nw;
+        h = nh;
+    }
+    return t;
+}
+
 // A PNG as a managed A8R8G8B8 texture with a full box-filtered mip chain, or null.
 IDirect3DTexture9 *load_png_texture(IDirect3DDevice9 *d, const std::wstring &file)
 {
@@ -361,41 +394,35 @@ IDirect3DTexture9 *load_png_texture(IDirect3DDevice9 *d, const std::wstring &fil
         logf("[fxtex] could not read %ls", file.c_str());
         return nullptr;
     }
-    IDirect3DTexture9 *t = nullptr;
-    if (FAILED(d->CreateTexture(w, h, 0, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &t, nullptr))) return nullptr;
-    for (DWORD lv = 0; lv < t->GetLevelCount(); lv++) {
-        D3DLOCKED_RECT lr;
-        if (FAILED(t->LockRect(lv, &lr, nullptr, 0))) break;
-        for (UINT y = 0; y < h; y++) memcpy((uint8_t *)lr.pBits + (size_t)y * lr.Pitch, &px[(size_t)y * w], w * 4);
-        t->UnlockRect(lv);
-        if (w == 1 && h == 1) break;
-        UINT nw = w > 1 ? w / 2 : 1, nh = h > 1 ? h / 2 : 1; // the next level: 2x2 averages (edges clamped)
-        std::vector<uint32_t> n((size_t)nw * nh);
-        for (UINT y = 0; y < nh; y++)
-            for (UINT x = 0; x < nw; x++) {
-                uint32_t sum[4] = {0, 0, 0, 0};
-                for (UINT k = 0; k < 4; k++) {
-                    UINT sx = std::min(w - 1, 2 * x + (k & 1)), sy = std::min(h - 1, 2 * y + (k >> 1));
-                    uint32_t c = px[(size_t)sy * w + sx];
-                    for (int b = 0; b < 4; b++) sum[b] += (c >> (8 * b)) & 0xFF;
-                }
-                uint32_t c = 0;
-                for (int b = 0; b < 4; b++) c |= ((sum[b] + 2) / 4) << (8 * b);
-                n[(size_t)y * nw + x] = c;
-            }
-        px.swap(n);
-        w = nw;
-        h = nh;
-    }
-    logf("[fxtex] loaded %ls", file.c_str());
+    IDirect3DTexture9 *t = texture_from_pixels(d, w, h, std::move(px));
+    if (t) logf("[fxtex] loaded %ls", file.c_str());
     return t;
+}
+
+// ---- Blood (PC SETTINGS > BLOOD; black.ini blood_style, blood_amount, blood_colour, blood_stains): the debris of
+// bullet hits on enemies (texture clothbits) as blood. A file in fx_textures\ or a line in fx_tint.txt for this hash
+// takes the place of the built-in texture or colour.
+constexpr uint64_t kBloodTextureHash = 0x8eb857a9d146436cull; // clothbits
+IDirect3DTexture9 *g_blood_tex[3]; // the built-in particle textures by style (d3d/blood_tex.cpp), made on first use
+
+IDirect3DTexture9 *blood_texture(IDirect3DDevice9 *d, int style)
+{
+    if (style < 1 || style > 2) return nullptr;
+    if (!g_blood_tex[style]) g_blood_tex[style] = texture_from_pixels(d, 128, 128, style == 1 ? bloodtex::mist(128) : bloodtex::drops(128));
+    return g_blood_tex[style];
 }
 
 // The replacement for the game texture r (host copy t), or null.
 IDirect3DTexture9 *fx_texture_replacement(IDirect3DDevice9 *d, Resource *r, IDirect3DBaseTexture9 *t)
 {
     fx_textures_rescan();
-    if (g_fx_textures.empty() || !t) return nullptr;
+    if (!t) return nullptr;
+    static int s_style = -1;
+    if (g_cfg.blood_style != s_style) { // BLOOD changed: textures are looked up again
+        s_style = g_cfg.blood_style;
+        g_fx_texture_for.clear();
+    }
+    if (g_fx_textures.empty() && !s_style) return nullptr;
     const PixelContainer *pc = (const PixelContainer *)r;
     FxTextureFor key = {nullptr, pc->Data, pc->Format, {}};
     if (!copy_guest_bytes((const uint8_t *)phys_to_virt(pc->Data), sizeof key.head, key.head)) return nullptr;
@@ -404,13 +431,16 @@ IDirect3DTexture9 *fx_texture_replacement(IDirect3DDevice9 *d, Resource *r, IDir
         !memcmp(it->second.head, key.head, sizeof key.head))
         return it->second.rep;
     IDirect3DTexture9 *rep = nullptr;
-    auto e = g_fx_textures.find(texture_hash(r));
+    uint64_t hash = texture_hash(r);
+    auto e = g_fx_textures.find(hash);
     if (e != g_fx_textures.end() && !e->second.file.empty()) {
         if (!e->second.tried) {
             e->second.tried = true;
             e->second.tex = load_png_texture(d, e->second.file);
         }
         rep = e->second.tex;
+    } else if (hash == kBloodTextureHash) {
+        rep = blood_texture(d, s_style);
     }
     key.rep = rep;
     g_fx_texture_for[t] = key;
@@ -1000,14 +1030,21 @@ void fx_tint_reload()
 }
 
 // For begin_draw: the tint for this draw (a blended particle with a listed texture), or null.
+FxTint g_blood_tint; // the built-in tint of the blood particles (BLOOD on, no fx_tint.txt line for them)
+
 const FxTint *fx_tint_for_draw(const uint32_t *sp)
 {
     fx_tint_reload();
-    if (g_fx_tints.empty() || !render_state()[XRS_ALPHABLENDENABLE]) return nullptr;
-    uint64_t h = texture_hash(g_st.textures[0]);
+    if ((g_fx_tints.empty() && !g_cfg.blood_style) || !render_state()[XRS_ALPHABLENDENABLE]) return nullptr;
+    uint64_t h = texture_hash_cached(g_st.textures[0]);
     if (!h) return nullptr;
     for (const FxTint &t : g_fx_tints)
         if (t.hash == h) return from_particle_code(sp) ? &t : nullptr;
+    if (h == kBloodTextureHash && g_cfg.blood_style && from_particle_code(sp)) {
+        float c = g_cfg.blood_colour;
+        g_blood_tint = {h, {0.40f * c, 0.018f * c, 0.018f * c}, g_cfg.blood_amount};
+        return &g_blood_tint;
+    }
     return nullptr;
 }
 
@@ -2304,7 +2341,6 @@ bool soft_particle_draw(IDirect3DDevice9 *d, VertexShader *vs, IDirect3DPixelSha
 // the scene depth, and where it falls inside a box the surface is multiplied by a splat from fx_textures\stains.png
 // (4 x 8 tiles). So the spray lands on whatever wall or floor is behind the enemy, even one hidden by the enemy when
 // it was hit, follows corners and steps, and is lit like the surface. Kept up to 96, the oldest replaced.
-constexpr uint64_t kBloodTextureHash = 0x8eb857a9d146436cull; // clothbits: the debris of bullet hits on enemies
 
 struct Stain {
     double w2d[4][4]; // world (row vector) -> box space, the box -1..1
@@ -2344,7 +2380,7 @@ const char kStainPS[] =
     "  clip(1 - abs(q.xyz));\n"
     "  float4 s = tex2D(atlas, (q.xy * float2(0.5, -0.5) + 0.5) * tile.xy + tile.zw);\n"
     "  float a = s.a * col.a * saturate((1 - abs(q.z)) * 3);\n"
-    "  return float4(lerp(float3(1, 1, 1), s.rgb * 2.5, a), 1);\n"
+    "  return float4(lerp(float3(1, 1, 1), saturate(s.rgb * col.rgb), a), 1);\n"
     "}\n";
 
 // The particle code's frame (see particle_template): the slot of its return address, or null.
@@ -2390,7 +2426,8 @@ void add_stain(const float hit[3])
         bx[k] = ax[k] * cr + ay[k] * sr;
         by[k] = ay[k] * cr - ax[k] * sr;
     }
-    double half_w = 0.30 + 0.25 * stain_rand(), near_gap = 0.35, half_len = 1.0; // metres
+    static const double kSize[4] = {0, 0.7, 1.0, 1.4}; // STAINS: small, medium, large
+    double half_w = (0.30 + 0.25 * stain_rand()) * kSize[std::clamp(g_cfg.blood_stains, 0, 3)], near_gap = 0.35, half_len = 1.0;
     double centre[3];
     for (int k = 0; k < 3; k++) centre[k] = hit[k] + dir[k] * (near_gap + half_len);
     Stain s{};
@@ -2414,13 +2451,59 @@ void add_stain(const float hit[3])
     if (logged++ < 5) logf("[stain] stain %zu at %.2f %.2f %.2f (shot from %.2f m)", g_stains.size(), hit[0], hit[1], hit[2], len);
 }
 
+// The blood particles' motion (BLOOD): written into their emitter template (FUN_0015B380's second argument, the
+// same LevelDat record in every level; NOTES.md "Blood") at their draws, so it changes live and BLOOD OFF puts the
+// game's values back. Checked first: blend index 7 at +0x64 and 8 at +0xD4, as the game's record has.
+struct BloodMotion {
+    float lifetime, gravity, burst, drift, size[3]; // +0x70, +0x78, +0x7C, +0x80, +0xA4..+0xAC
+};
+const BloodMotion kBloodMotion[3] = {
+    {1.0f, -1.0f, 14.0f, 0.5f, {0.10f, 0.02f, 0.0f}},   // the game's: cloth scraps that float and vanish
+    {0.9f, -0.6f, 6.0f, 0.3f, {0.12f, 0.35f, 0.55f}},   // mist: a slow burst that spreads and hangs
+    {1.2f, -5.0f, 10.0f, 0.5f, {0.16f, 0.12f, 0.05f}},  // drops: real gravity, sizes that last
+};
+
+bool write_guest_bytes(uint8_t *p, const void *src, uint32_t n)
+{
+    __try {
+        memcpy(p, src, n);
+        return true;
+    } __except (1) {
+        return false;
+    }
+}
+
+void blood_motion_apply(uint32_t tmpl)
+{
+    uint8_t t[0xE0];
+    if (!tmpl || !copy_guest_bytes((const uint8_t *)(uintptr_t)tmpl, sizeof t, t)) return;
+    uint32_t blend, count;
+    memcpy(&blend, t + 0x64, 4);
+    memcpy(&count, t + 0xD4, 4);
+    if (blend != 7 || count != 8) return;
+    const BloodMotion &m = kBloodMotion[std::clamp(g_cfg.blood_style, 0, 2)];
+    float now[7], want[7] = {m.lifetime, m.gravity, m.burst, m.drift, m.size[0], m.size[1], m.size[2]};
+    const int at[7] = {0x70, 0x78, 0x7C, 0x80, 0xA4, 0xA8, 0xAC};
+    bool same = true;
+    for (int i = 0; i < 7; i++) {
+        memcpy(&now[i], t + at[i], 4);
+        same = same && now[i] == want[i];
+    }
+    if (same) return;
+    for (int i = 0; i < 7; i++) write_guest_bytes((uint8_t *)(uintptr_t)tmpl + at[i], &want[i], 4);
+    static int logged;
+    if (logged++ < 5) logf("[blood] particle motion: %s (template %08x)", g_cfg.blood_style == 1 ? "mist" : g_cfg.blood_style == 2 ? "drops" : "the game's", tmpl);
+}
+
 // For a particle draw: the enemy-hit particles just spawned (age under 2 frames) become stains, one per hit
 // (particles within 0.3 m and 0.3 s of a hit already taken are the same hit).
 void stain_scan_particles(const uint32_t *sp)
 {
-    if (!g_cfg.blood_stains || texture_hash_cached(g_st.textures[0]) != kBloodTextureHash) return;
+    if (texture_hash_cached(g_st.textures[0]) != kBloodTextureHash) return;
     const uint32_t *q = particle_frame(sp);
     if (!q) return;
+    blood_motion_apply(q[2]);
+    if (!g_cfg.blood_stains) return;
     uint8_t obj[16], ctx[4];
     if (!copy_guest_bytes((const uint8_t *)(uintptr_t)q[1], 16, obj) ||
         !copy_guest_bytes((const uint8_t *)(uintptr_t)q[3] + 0x140, 4, ctx))
@@ -2461,8 +2544,9 @@ void draw_stains(IDirect3DDevice9 *d)
     g_stains_frame = f;
     if (!g_stain_tried) {
         g_stain_tried = true;
-        std::wstring file = fx_texture_dir() + L"\\stains.png";
-        g_stain_tex = load_png_texture(d, file);
+        std::wstring file = fx_texture_dir() + L"\\stains.png"; // or the port's own splats
+        g_stain_tex = GetFileAttributesW(file.c_str()) != INVALID_FILE_ATTRIBUTES ? load_png_texture(d, file) : nullptr;
+        if (!g_stain_tex) g_stain_tex = texture_from_pixels(d, 256, 512, bloodtex::stains(64));
         ID3DBlob *code = nullptr, *errors = nullptr;
         if (SUCCEEDED(xd3d::compile(kStainPS, sizeof kStainPS - 1, "stainps", nullptr, nullptr, "main", "ps_2_0",
                                     D3DCOMPILE_OPTIMIZATION_LEVEL2, 0, &code, &errors)))
@@ -2471,7 +2555,7 @@ void draw_stains(IDirect3DDevice9 *d)
             logf("[stain] pixel shader: %s", errors ? (const char *)errors->GetBufferPointer() : "?");
         if (code) code->Release();
         if (errors) errors->Release();
-        logf("[stain] blood stains %s", g_stain_ps && g_stain_tex ? "on" : "off (no shader or no fx_textures\\stains.png)");
+        logf("[stain] blood stains %s", g_stain_ps && g_stain_tex ? "ready" : "off (no shader)");
     }
     if (!g_stain_ps || !g_stain_tex) return;
     IDirect3DTexture9 *depth = scene_depth_copy();
@@ -2546,7 +2630,9 @@ void draw_stains(IDirect3DDevice9 *d)
         for (int i = 0; i < 4; i++)
             for (int j = 0; j < 4; j++) c[j][i] = (float)m.m[i][j]; // float4x4 registers hold columns
         memcpy(c[6], s.tile, 16);
-        c[7][3] = s.strength; // the colour is the texture's (x 2.5: the splats are drawn dark)
+        // the texture's colour x 2.5 (the splats are drawn dark), scaled with BLOOD COLOUR (0.56: as drawn)
+        c[7][0] = c[7][1] = c[7][2] = 2.5f * g_cfg.blood_colour / 0.56f;
+        c[7][3] = s.strength;
         d->SetPixelShaderConstantF(0, &c[0][0], 8);
         auto px = [&](float n) { return v.X + (n * 0.5f + 0.5f) * v.Width - 0.5f; };
         auto py = [&](float n) { return v.Y + (0.5f - n * 0.5f) * v.Height - 0.5f; };

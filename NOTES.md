@@ -663,3 +663,21 @@ MyMenu / the page timeline), key prompts, the effect probe.
   FUN_0016C510 -> FUN_0016A790) from the object at [0x2D67F4] + 0xD590. Not used by the stains.
 - **Pick-up prompts**: "hold %s to pick up" (0xB46BD216) and "hold %s to swap" (0xC3646E4B) get the button icon as
   an argument at run time, so key_prompts missed them; the use key (action 13) is now written in.
+
+## Blood settings and first-run setup (2026-12-26; release 0.5.0)
+
+- **BLOOD page** (fe/pc_settings.cpp rows 30-33, SOFT PARTICLES 34 on DISPLAY): blood_style 0-2, blood_amount,
+  blood_colour, blood_stains 0-3; all live. The particle motion is written into the clothbits emitter template at
+  its draws (d3d/draw.cpp blood_motion_apply; checked: +0x64 = 7, +0xD4 = 8), so tools/blood/make_blood.py and the
+  --game-override folder are no longer needed; OFF writes the game's values back. Built-in textures
+  (d3d/blood_tex.cpp: mist, drops, a 4 x 8 stain atlas) unless fx_textures\ has a file; built-in tint unless
+  fx_tint.txt has a line for 8eb857a9d146436c.
+- PC SETTINGS (fe/pages.cpp pc_menu) takes 5-8 groups: rows after the fourth are added below Options' rows (25.9
+  apart). The pause menu's group list (fe/pause_ui.cpp) shows six and scrolls at its ends (g_root_top).
+- **First-run setup** (src/setup.cpp): with no game on the command line, black.ini game_path, then game\ (searched
+  upward as before); none found, or --setup: a window asks for a disc image or an extracted folder. XDVDFS read
+  directly (partition offsets tried: 0, 0x18300000, 0x0FD90000, 0x02080000; checked against Black (USA).iso: the same
+  574 files as extract-xiso's). default.xbe's SHA-256 is checked before copying. black.ini's game_path line is read
+  whole (paths with spaces; the other keys stop at a space).
+- Release: tools/make_release.ps1 [-Build local] makes the zips and, with Inno Setup 6, the installer
+  (installer/black.iss: per-user install, {app}\port, the setup extracts to {app}\game). Notes: docs/releases/.

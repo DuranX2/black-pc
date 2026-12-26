@@ -255,6 +255,21 @@ const Row kRows[] = {
          if (i == 0 && want == at_start) s += audio_out::channels() == 6 ? L" (5.1)" : L" (STEREO)";
          return want != at_start ? s + L" (RESTART)" : s;
      }},
+    // BLOOD (30-33): the enemy-hit particles as blood and stains behind hits (d3d/draw.cpp, NOTES.md "Blood"), live
+    {"BLOOD", 3, [] { return std::clamp(g_cfg.blood_style, 0, 2); }, [](int i) { g_cfg.blood_style = i; },
+     [](int i) { return std::wstring(i == 2 ? L"DROPS" : i == 1 ? L"MIST" : L"OFF (ORIGINAL)"); }},
+    {"BLOOD AMOUNT", kSteps, [] { return step_of(g_cfg.blood_amount, 0.5f, 0.25f); },
+     [](int i) { g_cfg.blood_amount = 0.5f + 0.25f * i; }, [](int i) { return number(0.5f + 0.25f * i, L"X%.2f"); }, true},
+    {"BLOOD COLOUR", kSteps, [] { return step_of(g_cfg.blood_colour, 0.2f, 0.06f); },
+     [](int i) { g_cfg.blood_colour = 0.2f + 0.06f * i; },
+     [](int i) { return i == 0 ? std::wstring(L"NEAR BLACK") : number((0.2f + 0.06f * i) * 100, L"%.0f%%"); }, true},
+    {"STAINS", 4, [] { return std::clamp(g_cfg.blood_stains, 0, 3); }, [](int i) { g_cfg.blood_stains = i; },
+     [](int i) { return std::wstring(i == 3 ? L"LARGE" : i == 2 ? L"MEDIUM" : i == 1 ? L"SMALL" : L"OFF"); }},
+    // DISPLAY (34): particles fade near the surface behind them (d3d/draw.cpp soft_particle_draw), live
+    {"SOFT PARTICLES", 4,
+     [] { return g_cfg.soft_particles <= 0 ? 0 : g_cfg.soft_particles < 0.375f ? 1 : g_cfg.soft_particles < 0.75f ? 2 : 3; },
+     [](int i) { g_cfg.soft_particles = i == 3 ? 1.0f : i == 2 ? 0.5f : i == 1 ? 0.25f : 0.0f; },
+     [](int i) { return std::wstring(i == 3 ? L"HIGH" : i == 2 ? L"MEDIUM" : i == 1 ? L"LOW" : L"OFF (ORIGINAL)"); }},
 };
 constexpr int kRowN = sizeof kRows / sizeof kRows[0];
 constexpr int kKeyBindings = 15;
@@ -269,11 +284,12 @@ const std::vector<Group> &groups()
 {
     static const std::vector<Group> g = {
         {"PCVideo", "VIDEO", {0, 28, 1, 2, 3, 4}},
-        {"PCDisplay", "DISPLAY", {5, 6, 7, 8, 9}},
+        {"PCDisplay", "DISPLAY", {5, 6, 7, 8, 9, 34}},
         {"PCTweaks", "TWEAKS", {11, 17, 18, 19, 27, kWeaponBuffers}},
         {"PCAudio", "AUDIO AND MOVIES", {10, 12, kSpeakers, kLanguage}},
         {"PCControls", "CONTROLS", {13, 14, kAimMode, 26, kKeyBindings}},
         {"PCCheats", "CHEATS", {22, 23, 24, 25}},
+        {"PCBlood", "BLOOD", {30, 31, 32, 33}},
     };
     return g;
 }

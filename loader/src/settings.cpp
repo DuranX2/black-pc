@@ -46,6 +46,17 @@ void settings_load()
     char line[256];
     while (fgets(line, sizeof line, f)) {
         char key[64] = "", val[128] = "";
+        if (!strncmp(line, "game_path", 9) && strchr(line, '=')) { // a folder: may hold spaces (UTF-8)
+            std::string s = strchr(line, '=') + 1;
+            while (!s.empty() && strchr(" \t\r\n", s.back())) s.pop_back();
+            size_t b = s.find_first_not_of(" \t");
+            s = b == std::string::npos ? "" : s.substr(b);
+            int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
+            std::wstring w(n, L'\0');
+            if (n) MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), &w[0], n);
+            if (!cli("game_path")) g_cfg.game_path = w;
+            continue;
+        }
         if (line[0] == '#' || sscanf_s(line, " %63[^= ] = %127s", key, (unsigned)sizeof key, val, (unsigned)sizeof val) != 2) continue;
         std::string k = key;
         if (cli(k.c_str())) continue;
@@ -83,7 +94,10 @@ void settings_load()
         else if (k == "remix_particle_alpha") g_cfg.remix_particle_alpha = std::clamp(v, 0.0f, 1.0f);
         else if (k == "remix_postfx") g_cfg.remix_postfx = v != 0;
         else if (k == "soft_particles") g_cfg.soft_particles = std::clamp(v, 0.0f, 10.0f);
-        else if (k == "blood_stains") g_cfg.blood_stains = v != 0;
+        else if (k == "blood_stains") g_cfg.blood_stains = std::clamp((int)v, 0, 3);
+        else if (k == "blood_style") g_cfg.blood_style = std::clamp((int)v, 0, 2);
+        else if (k == "blood_amount") g_cfg.blood_amount = std::clamp(v, 0.25f, 8.0f);
+        else if (k == "blood_colour") g_cfg.blood_colour = std::clamp(v, 0.1f, 2.0f);
         else if (k == "remix_particle_lift") g_cfg.remix_particle_lift = std::clamp(v, 0.0f, 1.0f);
         else if (k == "key_prompts") g_cfg.key_prompts = v != 0;
         else if (k == "fast_menus") g_cfg.fast_menus = v != 0;
@@ -108,6 +122,12 @@ void settings_save()
     FILE *f = nullptr;
     if (_wfopen_s(&f, ini_file().c_str(), L"w") || !f) return;
     fprintf(f, "# BLACK PC port settings (written by PC SETTINGS and on exit; command-line flags override them)\n");
+    if (!g_cfg.game_path.empty()) { // the game's folder from the first-run setup (black.exe --setup chooses again)
+        int n = WideCharToMultiByte(CP_UTF8, 0, g_cfg.game_path.c_str(), (int)g_cfg.game_path.size(), nullptr, 0, nullptr, nullptr);
+        std::string s(n, '\0');
+        if (n) WideCharToMultiByte(CP_UTF8, 0, g_cfg.game_path.c_str(), (int)g_cfg.game_path.size(), &s[0], n, nullptr, nullptr);
+        fprintf(f, "game_path = %s\n", s.c_str());
+    }
     if (g_cfg.render_native) fprintf(f, "render = native\n");
     else if (g_cfg.render_h) fprintf(f, "render = %d\n", g_cfg.render_h);
     else fprintf(f, "render = scale\n");
@@ -136,7 +156,10 @@ void settings_save()
     fprintf(f, "remix_particle_alpha = %.2f\n", g_cfg.remix_particle_alpha);
     fprintf(f, "remix_postfx = %d\n", g_cfg.remix_postfx ? 1 : 0);
     fprintf(f, "soft_particles = %.2f\n", g_cfg.soft_particles);
-    fprintf(f, "blood_stains = %d\n", g_cfg.blood_stains ? 1 : 0);
+    fprintf(f, "blood_style = %d\n", g_cfg.blood_style);
+    fprintf(f, "blood_amount = %.2f\n", g_cfg.blood_amount);
+    fprintf(f, "blood_colour = %.2f\n", g_cfg.blood_colour);
+    fprintf(f, "blood_stains = %d\n", g_cfg.blood_stains);
     fprintf(f, "fast_menus = %d\n", g_cfg.fast_menus ? 1 : 0);
     fprintf(f, "weapon_buffers_mb = %u\n", g_cfg.buf_mb);
     fprintf(f, "lean_angle = %.1f\nlean_offset = %.3f\n", g_cfg.lean_angle, g_cfg.lean_offset);

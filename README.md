@@ -42,7 +42,19 @@ The game is fully playable. Please report problems in the issue tracker and incl
 
 ## Windows Setup
 
-1. Dump your NTSC-U or PAL Europe version of the game to an ISO and extract it with [extract-xiso](https://github.com/XboxDev/extract-xiso) (`extract-xiso -x Black.iso`). Rename the extracted folder to `game`.
+**With the installer** (`black-pc-<version>-setup.exe` from [Releases](../../releases)): run it, then start BLACK from the Start menu. The first start asks for your game (below). The installer puts the port in your user folder (no administrator rights needed), because the port keeps its saves and settings beside itself.
+
+**With the zip**: extract it anywhere and start `port\black.exe`.
+
+**The first start** opens a small setup window that asks for your own copy of the game:
+- **Select disc image (.iso)**: your NTSC-U or PAL Europe disc image of BLACK (a game image as extract-xiso makes, or a full disc dump). The port checks that it is a supported build, then extracts it to a `game` folder beside `port` (or a folder you pick).
+- **Select extracted game folder**: a folder that already holds the game's files (`default.xbe`).
+
+The choice is kept in `port\black.ini` (`game_path`); `black.exe --setup` (or "BLACK - choose the game again" in the Start menu) asks again.
+
+<details><summary>Setting the game up by hand</summary>
+
+1. Extract your NTSC-U or PAL Europe disc image with [extract-xiso](https://github.com/XboxDev/extract-xiso) (`extract-xiso -x Black.iso`). Rename the extracted folder to `game`.
 2. Check that you have the supported build. In PowerShell:
    ```powershell
    Get-FileHash game\default.xbe -Algorithm SHA256
@@ -50,7 +62,7 @@ The game is fully playable. Please report problems in the issue tracker and incl
    It must print one of these:
    - NTSC-U: `DF2739C372D254A90AEECCF5971D12097F22D89FBB90DB021FDA96DD4DEB68F6`
    - PAL Europe: `67F35121CCF622E7A293C402219596FE6456CA4C3D27E6F8139E449264DA30F0`
-3. Download the zip from [Releases](../../releases) and extract it next to the `game` folder, so the `port` folder sits beside it:
+3. Put the `port` folder beside it:
    ```text
    BLACK\
      game\
@@ -60,7 +72,9 @@ The game is fully playable. Please report problems in the issue tracker and incl
        black.exe
        blackrt.dll
    ```
-4. Start `port\black.exe`. 
+4. Start `port\black.exe`.
+
+</details>
 
 The port keeps everything it writes in the `port` folder: `savedata\` holds the Xbox hard disk (saved games and the game's settings), `black.ini` the port's settings, `black.log` the log of the last run and `cache\menus` the game's menu files with the PC SETTINGS pages added.
 

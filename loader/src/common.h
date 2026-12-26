@@ -39,6 +39,8 @@ struct Config {
     std::wstring xbe_path;     // game\default.xbe
     std::wstring game_dir;     // directory holding default.xbe = \Device\CdRom0
     std::wstring port_dir;     // black.exe's folder: the port's own files (savedata, black.ini, black.log, cache, perf)
+    std::wstring game_path;    // black.ini game_path: the game's folder chosen in the first-run setup (setup.cpp), or empty
+    bool setup_quit = false;   // the player closed the first-run setup: exit quietly
     std::wstring hdd_dir;      // host folder backing \Device\Harddisk0\PartitionN (default port_dir\savedata)
     std::wstring log_path;     // default port_dir\black.log
     std::wstring symbols_path; // optional functions.csv for crash reports
@@ -93,7 +95,11 @@ struct Config {
     float remix_particle_alpha = 0.5f; // remix mode: particle opacity scale (1 = the game's)
     bool remix_postfx = false; // remix mode: draw the game's full-screen effects (they read its unlit frame)
     float soft_particles = 0.5f; // particles fade out within this distance (metres) of the surface behind them; 0 = off
-    bool blood_stains = true; // blood sprayed onto surfaces behind enemy hits (draw.cpp, fx_textures\\stains.png)
+    // Blood (d3d/draw.cpp, PC SETTINGS > BLOOD): the enemy-hit particles (texture clothbits) as blood
+    int blood_style = 0;          // 0 the game's (bloodless), 1 a red mist, 2 droplets
+    float blood_amount = 2.0f;    // the particles' opacity scale
+    float blood_colour = 0.56f;   // brightness of the red (1 = the base red 0.40 / 0.018 / 0.018)
+    int blood_stains = 0;         // stains behind hits: 0 off, 1 small, 2 medium, 3 large
     bool remix_particles = true; // remix mode: depth-tested screen-space sprites (particles) rebuilt in 3D
     bool remix_hud = true;     // remix mode: screen-space programs as orthographic fixed-function draws (Remix's UI)
     bool remix_mode = false;   // RTX Remix: world draws as fixed-function transforms (d3d/draw.cpp; --remix, remix_mode)

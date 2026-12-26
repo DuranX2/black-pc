@@ -913,53 +913,52 @@ void main_menu_quit(Movie &mv, int textanim, float dy, int reveal, uint32_t bar_
 
 void pc_menu(Movie &mv)
 {
+    // Options' four rows hold the first four groups; the others are added below them (each at depths no frame uses
+    // yet), as PC SETTINGS is below Options' rows. Buttons top to bottom, wrapping.
     const auto &groups = pcset::groups();
-    if (groups.size() != 6) throw Error("the PC SETTINGS menu has six rows");
+    const int n = (int)groups.size();
+    if (n < 5 || n > 8) throw Error("the PC SETTINGS menu has five to eight rows");
     literal(mv, mv.character(18), "PC SETTINGS");
     const int texts[4] = {14, 11, 8, 5}; // rows top to bottom: ControllerSetup, SoundSetup, PictureSetup, Playerprofile
     for (int i = 0; i < 4; i++) literal(mv, mv.character(texts[i]), groups[i].title);
-    // the fifth and sixth below the Options rows, as PC SETTINGS in Options (each at depths no frame uses yet)
-    for (int i = 4; i < 6; i++)
+    for (int i = 4; i < n; i++)
         add_menu_row(mv, mv.character(27), groups[i].title, "PCGroup" + std::to_string(i + 1) + "_Text", 25.9f * (i - 3), 55, 21,
                      free_depth(mv, mv.character(27), 22), free_depth(mv, mv.character(27), 2));
+    static std::vector<std::string> buttons;
+    buttons = {"controllerButton", "soundButton", "pictureButton", "Playerprofile"};
+    for (int i = 4; i < n; i++) buttons.push_back("group" + std::to_string(i + 1) + "Button");
     uint32_t script = mv.main_script();
     for (const char *f : {"PagePrepare", "PageRelease", "PageDestruct", "Update"}) mv.rename_function(script, f, std::string(f) + "0");
     Classes classes = own_classes_prepare(mv);
     Asm a(mv);
     own_classes_script(a, classes, "pcs");
-    // the mouse: the six rows top to bottom are the buttons below; each button keeps its row's clip in movieClip
-    heal_update(a, "group5Button", classes, "pcs", [](Asm &f) {
-        static const char *const kButtons[6] = {"controllerButton", "soundButton", "pictureButton", "Playerprofile", "group5Button",
-                                                "group6Button"};
-        emit_rows_report(f, {"Main", "TextAnim"}, pcset::kRootPage, 6, [](size_t i) { return std::string(kButtons[i]); },
-                         [](size_t i) { return Path{kButtons[i], "movieClip"}; });
+    // the mouse: the rows top to bottom are the buttons below; each button keeps its row's clip in movieClip
+    heal_update(a, "group5Button", classes, "pcs", [n](Asm &f) {
+        emit_rows_report(f, {"Main", "TextAnim"}, pcset::kRootPage, n, [](size_t i) { return buttons[i]; },
+                         [](size_t i) { return Path{buttons[i], "movieClip"}; });
     });
-    a.push(Value::S("group5Button")).define_local2();
-    a.function2("PagePrepare", [&groups](Asm &f) {
+    for (int i = 4; i < n; i++) a.push(Value::S(buttons[i])).define_local2();
+    a.function2("PagePrepare", [&groups, n](Asm &f) {
         call_function(f, "PagePrepare0");
-        make(f, "group5Button", "BkMenuButton", {at({"Main", "TextAnim", "PCGroup5_Text"})});
-        make(f, "group6Button", "BkMenuButton", {at({"Main", "TextAnim", "PCGroup6_Text"})});
-        set(f, {"Playerprofile"}, "buttonDown", at({"group5Button"}));
-        set(f, {"group5Button"}, "buttonUp", at({"Playerprofile"}));
-        set(f, {"group5Button"}, "buttonDown", at({"group6Button"}));
-        set(f, {"group6Button"}, "buttonUp", at({"group5Button"}));
-        set(f, {"group6Button"}, "buttonDown", at({"controllerButton"}));
-        set(f, {"controllerButton"}, "buttonUp", at({"group6Button"}));
-        const char *buttons[6] = {"controllerButton", "soundButton", "pictureButton", "Playerprofile", "group5Button", "group6Button"};
-        for (int i = 0; i < 6; i++) set(f, {buttons[i]}, "actionSelectPage", S(groups[i].page));
+        for (int i = 4; i < n; i++)
+            make(f, buttons[i], "BkMenuButton", {at({"Main", "TextAnim", "PCGroup" + std::to_string(i + 1) + "_Text"})});
+        for (int i = 3; i < n; i++) { // Options' own rows are linked among themselves down to Playerprofile
+            int next = (i + 1) % n;
+            set(f, {buttons[i]}, "buttonDown", at({buttons[next]}));
+            set(f, {buttons[next]}, "buttonUp", at({buttons[i]}));
+        }
+        for (int i = 0; i < n; i++) set(f, {buttons[i]}, "actionSelectPage", S(groups[i].page));
         call(f, {"MyMenu"}, "SetFunctionBack"); // no argument: not Options' own back (save and leave)
         call(f, {"MyMenu"}, "SetPageBack", {S("OptionsMenuXbox")});
         f.push_true().ret();
     });
-    a.function2("PageRelease", [](Asm &f) {
+    a.function2("PageRelease", [n](Asm &f) {
         call_function(f, "PageRelease0");
-        call(f, {"group5Button"}, "Release");
-        call(f, {"group6Button"}, "Release");
+        for (int i = 4; i < n; i++) call(f, {buttons[i]}, "Release");
     });
-    a.function2("PageDestruct", [](Asm &f) {
+    a.function2("PageDestruct", [n](Asm &f) {
         call_function(f, "PageDestruct0");
-        f.push(Value::S("group5Button")).delete2().pop();
-        f.push(Value::S("group6Button")).delete2().pop();
+        for (int i = 4; i < n; i++) f.push(Value::S(buttons[i])).delete2().pop();
     });
     mv.append_control(mv.main, 0, mv.do_action(a.finish()));
 }
