@@ -127,6 +127,7 @@ const Handler kHandlers[] = {
 static int __cdecl fe_dispatch(uint8_t *fe)
 {
     name_typing_update(); // registers its values on the first call, before fe_vars_poll puts them in the table
+    autostart_update();   // --start-mission
     fe_vars_poll();
     static int s_tick;
     bool tick = s_tick++ % 15 == 0; // values changed elsewhere (hotkeys, the window)

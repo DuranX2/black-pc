@@ -13,6 +13,7 @@
 #include "xbe.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -88,6 +89,8 @@ struct Press {
     uint32_t hold_ms;
 };
 std::vector<Press> g_presses;
+// autostart.cpp (--start-mission): one held button set from the front-end thread, applied by the next polls
+std::atomic<uint32_t> g_auto_button, g_auto_until_ms;
 ULONGLONG g_first_poll_ms;
 int g_script_mx, g_script_my; // scripted mouse counts for this poll
 
@@ -240,6 +243,7 @@ void apply_presses(XGamepad &g)
     if (!g_first_poll_ms) g_first_poll_ms = GetTickCount64();
     uint32_t ms = (uint32_t)(GetTickCount64() - g_first_poll_ms);
     read_press_file(ms);
+    if (g_auto_button.load() && ms < g_auto_until_ms.load()) g.wButtons |= (uint16_t)g_auto_button.load();
     for (const Press &p : g_presses) {
         if (p.timed ? (ms < p.frame || ms >= p.frame + p.hold_ms) : (f < p.frame || f >= p.frame + 10)) continue;
         const std::string &b = p.button;
@@ -430,6 +434,15 @@ static const xd3d::Hle kTable[] = {
     H(0x0027ddf8, XInputGetState, "s s", true),
     H(0x0027de6b, XInputSetState, "s s", true),
 };
+
+// autostart.cpp: hold a button (XInput wButtons bits: 0x10 START) for hold_ms from now.
+void auto_press(uint32_t buttons, uint32_t hold_ms)
+{
+    if (!g_first_poll_ms) return; // no poll yet
+    uint32_t ms = (uint32_t)(GetTickCount64() - g_first_poll_ms);
+    g_auto_until_ms = ms + hold_ms;
+    g_auto_button = buttons;
+}
 
 } // namespace xinput
 

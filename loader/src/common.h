@@ -88,10 +88,17 @@ struct Config {
     float lean_offset = 0.35f; // (--lean-angle, --lean-offset)
     bool fast_menus = false;   // menu animations twice as fast at 60 fps (fe/menu_speed.cpp; --fast-menus, PC SETTINGS)
     bool remix_effects = true; // remix mode: blended draws too, with vertex colours (remix_effects = 0: they stay on shaders)
+    float remix_particle_lift = 0.35f; // remix mode: particle colours this far toward white (0 = the game's; smoke looked black)
+    float remix_world_colour = 1.0f; // remix mode: share of the world's vertex colours (painted shading) in the albedo (0 = none)
+    float remix_particle_alpha = 0.5f; // remix mode: particle opacity scale (1 = the game's)
+    bool remix_postfx = false; // remix mode: draw the game's full-screen effects (they read its unlit frame)
+    bool remix_particles = true; // remix mode: depth-tested screen-space sprites (particles) rebuilt in 3D
     bool remix_hud = true;     // remix mode: screen-space programs as orthographic fixed-function draws (Remix's UI)
     bool remix_mode = false;   // RTX Remix: world draws as fixed-function transforms (d3d/draw.cpp; --remix, remix_mode)
     bool key_prompts = true;   // hint text names the bound keys, not pad icons (fe/pages.cpp; --pad-prompts, key_prompts)
     bool reload_blur = true;   // the game's screen blur while reloading (reload_blur.cpp; --no-reload-blur, PC SETTINGS)
+    int start_mission = 0;     // --start-mission N (1-8): straight into that mission (autostart.cpp); 0 = off
+    int start_difficulty = 1;  // --difficulty D (0-3) for --start-mission
     float fov = 70.0f;         // horizontal field of view in play, degrees (fov.cpp; --fov, PC SETTINGS; the game's is 70)
     bool skip_movies = true;   // A / START skip any movie, also unseen ones (input/movies.cpp; --no-movie-skip, PC SETTINGS)
     bool known_build = false;  // the XBE is the address-table source build (NTSC-U)
@@ -145,6 +152,7 @@ extern std::atomic<uint32_t> g_frame_count; // frames presented so far (d3d/devi
 // Logging: every line goes to the log file and the console, prefixed with time and host thread id.
 void log_init(const std::wstring &path);
 void logf(const char *fmt, ...); // the log file (and the console with --verbose)
+void autostart_update(); // autostart.cpp: --start-mission, from the front end's updates (fe/calls.cpp)
 void logv(const char *fmt, va_list ap);
 void logc(const char *fmt, ...); // the log file and the console: startup, setup errors, exit, crashes
 [[noreturn]] void fatal(const char *fmt, ...);

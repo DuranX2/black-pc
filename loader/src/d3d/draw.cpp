@@ -657,6 +657,7 @@ struct DrawCtx {
     bool remix_colour = false; // with vertex colours (blended)
     bool remix2d = false; // a HUD draw for RTX Remix (remix_begin_2d)
     bool remix_skin = false; // a skinned draw for RTX Remix (indexed vertex blending)
+    bool remix_particle = false; // a HUD-type sprite rebuilt in 3D (remix_begin_2d)
 };
 
 // --debug-draws N: describe the first N draws (vertex data, constants, key states).
@@ -724,16 +725,18 @@ std::string probe_texture(const Resource *r)
     return head;
 }
 
-void probe_draw()
+const char *g_draw_api = "buffer"; // the probe: "immediate" while draw_immediate runs
+
+void probe_draw(const char *remix)
 {
     const uint32_t *rs = render_state();
     if (!rs[XRS_ALPHABLENDENABLE] && !g_probe_all) return;
     std::string from = game_callers((const uint32_t *)_AddressOfReturnAddress());
-    char key[512];
-    snprintf(key, sizeof key, "from %s | tex0 %08x tex1 %08x | ps 0x%x vs 0x%x | blend %u 0x%x/0x%x op 0x%x | z write %u",
+    char key[768];
+    snprintf(key, sizeof key, "from %s | tex0 %08x tex1 %08x | ps 0x%x vs 0x%x | blend %u 0x%x/0x%x op 0x%x | z write %u | %s draw, %s",
              from.c_str(), g_st.textures[0] ? g_st.textures[0]->Data : 0, g_st.textures[1] ? g_st.textures[1]->Data : 0,
              g_st.pixel_shader, g_st.vertex_shader, rs[XRS_ALPHABLENDENABLE], rs[XRS_SRCBLEND], rs[XRS_DESTBLEND],
-             rs[XRS_BLENDOP], rs[XRS_ZWRITEENABLE]);
+             rs[XRS_BLENDOP], rs[XRS_ZWRITEENABLE], g_draw_api, remix);
     ProbeEntry &e = g_probe[key];
     if (!e.draws) {
         e.tex0 = probe_texture(g_st.textures[0]);
@@ -969,6 +972,22 @@ uint32_t g_remix_sky_draws;
 uint32_t g_remix_mismatch;
 bool g_remix_vp_ok, g_remix_vp_valid;
 
+// The instanced program (6FF0 in a level-0 run: per-instance offsets, possibly particles or foliage): v4.x selects
+// an instance, position p = v0 + c[v4.x - 36].xyz, then p += ((p . c-93) + c-96.y) x (c-96.x - v3.w) x c-92.xyz,
+// colour = (v3.xyz x c[v4.x - 36].w, (c-94.x - v4.x) x c-94.y), then p times c-86. Matched instruction by
+// instruction; remix_pack computes p and the colour on the CPU (kind 5).
+bool remix_classify_instanced(const std::string &dis)
+{
+    static const char *const lines[] = {
+        "arl a0.x, v4.x", "add r3.xyz, v0.xyzz, c[a0.x-36].xyzz", "mul oD0.xyz, v3.xyzz, c[a0.x-36].w", "dp3 r5.x, r3, c-93",
+        "add r8.x, c-94.x, -v4.x", "add r6.x, r5.x, c-96.y", "mul oD0.w, r8.x, c-94.y", "add r4.w, c-96.x, -v3.w",
+        "mul r7.x, r6.x, r4.w", "mad r2.xyz, r7.x, c-92, r3.xyzz", "dp4 oPos.x, r2, c-86", "dp4 oPos.y, r2, c-85",
+        "dp4 oPos.z, r2, c-84", "dp4 oPos.w, r2, c-83", "mov oT0, v9"};
+    for (const char *l : lines)
+        if (dis.find(l) == std::string::npos) return false;
+    return dis.find("arl a0.x, v4.y") == std::string::npos;
+}
+
 // Skinned programs (characters, the first-person hands and gun): up to four bones per vertex, indices in v4 (row
 // offsets, through arl a0.x), weights in v1, each bone three float4 rows at c[a0.x + base .. + 2]; the blended
 // position (dp4 rN.x..z, v0, ...) then times c-86 like a rigid program. Fixed-function indexed vertex blending does
@@ -1155,6 +1174,18 @@ bool remix_rigid(VertexShader *vs)
             if (vs->elements[i].reg == 0 && vs->elements[i].stream == 0) pos3 = true;
         rigid = rigid && pos3 && uv;
         vs->remix_kind = rigid ? 2 : 1;
+        bool v3 = false, v4 = false;
+        for (uint32_t i = 0; i < vs->num_elements; i++) {
+            v3 = v3 || vs->elements[i].reg == 3;
+            v4 = v4 || vs->elements[i].reg == 4;
+        }
+        if (!rigid && v3 && v4 && pos3 && remix_classify_instanced(dis)) {
+            vs->remix_kind = 5;
+            vs->remix_row = -86;
+            vs->remix_flags = 1;
+            logf("[remix] shader %p: instanced (per-instance offset c[v4.x-36] and sway): positions on the CPU", vs);
+            return true;
+        }
         if (!rigid && remix_classify_skin(vs, dis)) {
             vs->remix_kind = 4;
             vs->remix_flags = 0;
@@ -1176,7 +1207,7 @@ bool remix_rigid(VertexShader *vs)
         else
             logf("[remix] shader %p: stays on its shader", vs);
     }
-    return vs->remix_kind == 2 || vs->remix_kind == 4;
+    return vs->remix_kind == 2 || vs->remix_kind == 4 || vs->remix_kind == 5;
 }
 
 // The fixed-function vertex: position, normal (v2), colour (v3, D3DCOLOR: what Remix reads), uv0 (v9), uv1 (v10),
@@ -1222,7 +1253,11 @@ bool g_remix_sky_report_verts; // prog_vertices: describe the packed vertices of
 // world was unaffected).
 bool g_remix_sky_buffers;
 uint32_t g_sky_uploads; // sky buffer rewrites (sky_buffer_draw), in the frame log line
+uint32_t g_sky_slot; // sky draws so far this frame (sky_buffer_draw; reset by remix_count_frame)
 bool g_remix_colour_v3 = true;
+// Opaque world draws: how much of the vertex colour (the game's painted-in shading) goes into Remix's albedo
+// (g_cfg.remix_world_colour; 0 for every other draw, which takes its colour as it is).
+float g_remix_world_mix = 0.0f;
 
 IDirect3DVertexDeclaration9 *remix_decl(const VertexShader *vs, bool colour)
 {
@@ -1249,15 +1284,42 @@ const uint8_t *remix_pack(const VertexShader *vs, bool colour, uint32_t count, u
     if (g_remix_pack.size() < (size_t)count * l.stride) g_remix_pack.resize((size_t)count * l.stride);
     const uint8_t *src = (const uint8_t *)g_conv.data();
     uint8_t *dst = g_remix_pack.data();
+    int e3 = -1, e4 = -1; // the instanced program's v3 and v4
+    if (vs->remix_kind == 5)
+        for (uint32_t i = 0; i < vs->num_elements; i++) {
+            if (vs->elements[i].reg == 3) e3 = (int)i;
+            if (vs->elements[i].reg == 4) e4 = (int)i;
+        }
+    const float(*c)[4] = g_st.vs_constants;
     for (uint32_t v = 0; v < count; v++, src += conv_stride, dst += l.stride) {
+        float ipos[4], icol[4];
+        if (vs->remix_kind == 5 && e3 >= 0 && e4 >= 0) { // the program's arithmetic (remix_classify_instanced)
+            const float *p0 = (const float *)(src + 16 * l.src[0]), *v3 = (const float *)(src + 16 * e3),
+                        *v4 = (const float *)(src + 16 * e4);
+            int slot = 96 - 36 + (int)lroundf(v4[0]);
+            if (slot < 0 || slot >= 192) slot = 96 - 36;
+            float r3[3] = {p0[0] + c[slot][0], p0[1] + c[slot][1], p0[2] + c[slot][2]};
+            float r5 = r3[0] * c[96 - 93][0] + r3[1] * c[96 - 93][1] + r3[2] * c[96 - 93][2];
+            float r7 = (r5 + c[0][1]) * (c[0][0] - v3[3]);
+            for (int i = 0; i < 3; i++) ipos[i] = r7 * c[96 - 92][i] + r3[i];
+            ipos[3] = 1.0f;
+            for (int i = 0; i < 3; i++) icol[i] = v3[i] * c[slot][3];
+            icol[3] = (c[96 - 94][0] - v4[0]) * c[96 - 94][1];
+        }
         for (int k = 0; k < 5; k++) {
             if (l.off[k] < 0) continue;
             const float *f = l.src[k] >= 0 ? (const float *)(src + 16 * l.src[k]) : nullptr;
+            if (vs->remix_kind == 5 && e3 >= 0 && e4 >= 0) {
+                if (k == 0) f = ipos;
+                if (k == 2) f = icol;
+            }
             if (k == 2 && (l.src[k] < 0 || !g_remix_colour_v3)) {
                 memcpy(dst + l.off[k], &g_remix_const_colour, 4);
             } else if (k == 2) {
                 auto b = [](float x) { return (uint32_t)lroundf((x < 0 ? 0 : x > 1 ? 1 : x) * 255.0f); };
-                uint32_t c = b(f[3]) << 24 | b(f[0]) << 16 | b(f[1]) << 8 | b(f[2]);
+                float m = g_remix_world_mix, rgb[3];
+                for (int i = 0; i < 3; i++) rgb[i] = m > 0 ? 1.0f - m * (1.0f - (f[i] > 1 ? 1 : f[i])) : f[i];
+                uint32_t c = b(f[3]) << 24 | b(rgb[0]) << 16 | b(rgb[1]) << 8 | b(rgb[2]);
                 memcpy(dst + l.off[k], &c, 4);
             } else {
                 memcpy(dst + l.off[k], f, k < 2 ? 12 : 8);
@@ -1381,9 +1443,18 @@ const uint8_t *remix_skin_pack(const VertexShader *vs, uint32_t count, uint32_t 
         memcpy(dst + l.off[0], src + 16 * l.src[0], 12);
         if (l.off[1] >= 0) memcpy(dst + l.off[1], src + 16 * l.src[1], 4 * (bones - 1));
         const float *ix = (const float *)(src + 16 * l.src[2]);
+        const float *wt = l.src[1] >= 0 ? (const float *)(src + 16 * l.src[1]) : nullptr;
+        // Fixed-function blending takes bones - 1 weights and gives the last bone 1 - their sum; the program weights
+        // all four. The game's byte weights do not always add up to 1, and an unused slot's index is anything: the
+        // remainder went to a bone that is not the vertex's (spikes on bodies). A zero-weight slot gets the vertex's
+        // main bone, so a remainder stays on a bone of its own.
+        int main_k = 0;
+        for (int k = 1; k < bones && wt; k++)
+            if (wt[k] > wt[main_k]) main_k = k;
         uint8_t b[4] = {0, 0, 0, 0};
         for (int k = 0; k < bones; k++) {
-            long n = lroundf(ix[k]);
+            int kk = wt && bones > 1 && wt[k] <= 0.0f ? main_k : k;
+            long n = lroundf(ix[kk]);
             b[k] = (uint8_t)(n < 0 ? 0 : n > 255 ? 255 : n);
             g_remix_bone_used[b[k]] = 1;
         }
@@ -1469,7 +1540,45 @@ IDirect3DVertexDeclaration9 *remix2d_decl(const VertexShader *vs)
     return d;
 }
 
-const uint8_t *remix2d_pack(const VertexShader *vs, uint32_t count, uint32_t conv_stride, uint32_t *stride)
+// Particles: the game projects its particles to the screen on the CPU and draws them as screen-space sprites (the
+// sprite renderer, 0x2AC1E < 0x15B8F6, like the HUD). Under Remix that made them flat UI over the picture. A sprite
+// drawn by the particle code (from_particle_code) is put back in the world: screen position and depth -> the
+// normalised device coordinates the HUD projection gives (pos x a + b - vpOffset) / vpScale -> times inverse(VIEW x
+// PROJECTION), divided by w. Drawn with WORLD = identity and the game's camera, Remix path-traces them (translucent,
+// alpha-blended).
+struct SpriteUnproject {
+    float a[3], b[3], k[3], o[3];
+    M4d inv; // inverse(VIEW x PROJECTION), full (the z column matters here: the depth is the input)
+} g_sprite;
+D3DMATRIX g_sprite_key[2];
+bool g_sprite_key_valid, g_sprite_inv_ok;
+uint32_t g_remix_particle_draws;
+
+// Whether the game's particle code (the call returning to 0x15B8F6, under the sprite flush 0x2AC1E) is on the stack:
+// the HUD (0xD4CA1) and the menus use the same screen-space programs and are depth-tested too (a first version took
+// every depth-tested sprite: the HUD vanished into the world and the menus were zoomed in).
+bool from_particle_code(const uint32_t *sp)
+{
+    static const uint32_t ret = xbe_va(0x0015B8F6);
+    const uint32_t *top = (const uint32_t *)((NT_TIB *)NtCurrentTeb())->StackBase;
+    for (const uint32_t *p = sp; p < top && p < sp + 0x400; p++)
+        if (*p == ret) return true;
+    return false;
+}
+
+bool sprite_inverse()
+{
+    const D3DMATRIX &v = g_st.transforms[0], &p = g_st.transforms[1];
+    if (!g_sprite_key_valid || memcmp(&g_sprite_key[0], &v, sizeof v) || memcmp(&g_sprite_key[1], &p, sizeof p)) {
+        g_sprite_key[0] = v;
+        g_sprite_key[1] = p;
+        g_sprite_key_valid = true;
+        g_sprite_inv_ok = invert(mul(from_d3d(v), from_d3d(p)), g_sprite.inv);
+    }
+    return g_sprite_inv_ok;
+}
+
+const uint8_t *remix2d_pack(const VertexShader *vs, uint32_t count, uint32_t conv_stride, uint32_t *stride, bool unproject)
 {
     Remix2DLayout l = remix2d_layout(vs);
     *stride = l.stride;
@@ -1478,13 +1587,33 @@ const uint8_t *remix2d_pack(const VertexShader *vs, uint32_t count, uint32_t con
     uint8_t *dst = g_remix_pack.data();
     static const float unit[4] = {0, 0, 0, 1};
     for (uint32_t v = 0; v < count; v++, src += conv_stride, dst += l.stride) {
-        memcpy(dst, l.pos_src >= 0 ? (const float *)(src + 16 * l.pos_src) : unit, 12);
+        const float *pos = l.pos_src >= 0 ? (const float *)(src + 16 * l.pos_src) : unit;
+        if (unproject) {
+            double n[4] = {0, 0, 0, 1}, w[4] = {0, 0, 0, 0};
+            for (int i = 0; i < 3; i++) {
+                double sp = (double)pos[i] * g_sprite.a[i] + g_sprite.b[i];
+                n[i] = g_sprite.k[i] != 0.0f ? (sp - g_sprite.o[i]) / g_sprite.k[i] : 0.0;
+            }
+            for (int j = 0; j < 4; j++)
+                for (int i = 0; i < 4; i++) w[j] += n[i] * g_sprite.inv.m[i][j];
+            float out[3] = {0, 0, 0};
+            if (fabs(w[3]) > 1e-12)
+                for (int i = 0; i < 3; i++) out[i] = (float)(w[i] / w[3]);
+            memcpy(dst, out, 12);
+        } else {
+            memcpy(dst, pos, 12);
+        }
         for (int k = 0; k < 5; k++) {
             if (l.off[k] < 0) continue;
             const float *f = l.src[k] >= 0 ? (const float *)(src + 16 * l.src[k]) : unit;
             if (k == 0) {
                 auto b = [](float x) { return (uint32_t)lroundf((x < 0 ? 0 : x > 1 ? 1 : x) * 255.0f); };
-                uint32_t c = b(f[3]) << 24 | b(f[0]) << 16 | b(f[1]) << 8 | b(f[2]);
+                float rgb[3] = {f[0], f[1], f[2]};
+                if (unproject) // particles: the game's colours are dark (lit by its own shading); as Remix albedo smoke went black
+                    for (float &x : rgb) x = g_cfg.remix_particle_lift + (1.0f - g_cfg.remix_particle_lift) * x;
+                // and their opacity scaled (remix_particle_alpha): stacked as path-traced layers, smoke was a solid cloud
+                float a = unproject ? f[3] * g_cfg.remix_particle_alpha : f[3];
+                uint32_t c = b(a) << 24 | b(rgb[0]) << 16 | b(rgb[1]) << 8 | b(rgb[2]);
                 memcpy(dst + l.off[k], &c, 4);
             } else {
                 memcpy(dst + l.off[k], f, 16);
@@ -1500,9 +1629,12 @@ uint32_t g_remix_2d_draws, g_remix_2d_skipped;
 // Set up a HUD draw: no vertex shader, WORLD = VIEW = identity and an orthographic PROJECTION that does the
 // program's position arithmetic and the translated shaders' screen-to-clip step (nv2a_vsh.cpp: (pos - vpOffset) /
 // vpScale; w cancels), no depth write. The game's pixel shader stays. False: draw it with its shader.
-bool remix_begin_2d(IDirect3DDevice9 *d, VertexShader *vs)
+bool remix_begin_2d(IDirect3DDevice9 *d, VertexShader *vs, bool *particle)
 {
-    if (vs->remix_kind != 3 || !g_cfg.remix_hud) return false;
+    *particle = false;
+    // Not for immediate mode: its screen-space draws include full-screen quads early in the frame, and Remix puts the
+    // path-traced picture in at the first UI draw (as with rtx.preTransformedVerticesIsUI, the level was covered).
+    if (vs->remix_kind != 3 || !g_cfg.remix_hud || !strcmp(g_draw_api, "immediate")) return false;
     for (int s = 0; s < 4; s++)
         if (is_render_target_texture(g_tex_sent[s])) { // a pass over the rendered frame, not HUD
             g_remix_2d_skipped++;
@@ -1510,6 +1642,44 @@ bool remix_begin_2d(IDirect3DDevice9 *d, VertexShader *vs)
         }
     float k[4], o[4];
     host_viewport_transform(k, o);
+    if (g_cfg.remix_particles && from_particle_code((const uint32_t *)_AddressOfReturnAddress()) && sprite_inverse()) {
+        // A particle: rebuilt in 3D by remix2d_pack, drawn with the game's camera.
+        for (int i = 0; i < 3; i++) {
+            g_sprite.a[i] = vs->remix2d_a == 127 ? 1.0f : g_st.vs_constants[96 + vs->remix2d_a][i];
+            g_sprite.b[i] = vs->remix2d_b == 127 ? 0.0f : g_st.vs_constants[96 + vs->remix2d_b][i];
+            g_sprite.k[i] = k[i];
+            g_sprite.o[i] = o[i];
+        }
+        D3DMATRIX ident = {};
+        ident._11 = ident._22 = ident._33 = ident._44 = 1.0f;
+        set_vs(d, nullptr);
+        set_ps(d, nullptr);
+        d->SetTransform(D3DTS_WORLD, &ident);
+        g_remix_world_dirty = true;
+        d->SetRenderState(D3DRS_LIGHTING, FALSE);
+        d->SetRenderState(D3DRS_FOGENABLE, FALSE);
+        g_rs_valid[XRS_LIGHTING] = g_rs_valid[XRS_FOGENABLE] = false;
+        apply_fvf_texture_scale(d);
+        // texture x the particle's colour and alpha (the game sets its colour per particle)
+        bool tex = g_tex_sent[0] != nullptr;
+        DWORD op = tex ? D3DTOP_MODULATE : D3DTOP_SELECTARG2;
+        d->SetTextureStageState(0, D3DTSS_COLOROP, op);
+        d->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+        d->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+        d->SetTextureStageState(0, D3DTSS_ALPHAOP, op);
+        d->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+        d->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
+        d->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, 0);
+        d->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+        d->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+        for (int s = 0; s < 2; s++) {
+            for (int t = 12; t < 22; t++) g_ts_valid[s][t] = false;
+            g_ts_valid[s][28] = false;
+        }
+        *particle = true;
+        g_remix_particle_draws++;
+        return true;
+    }
     D3DMATRIX proj = {};
     for (int i = 0; i < 3; i++) {
         float a = vs->remix2d_a == 127 ? 1.0f : g_st.vs_constants[96 + vs->remix2d_a][i];
@@ -1584,6 +1754,13 @@ bool remix_begin(IDirect3DDevice9 *d, VertexShader *vs, bool game_ps, bool *colo
     if (blended && !g_cfg.remix_effects) return false;
     *colour = blended && (vs->remix_flags & 1);
     g_remix_colour_v3 = true;
+    g_remix_world_mix = 0.0f;
+    // Opaque world: BLACK darkens its pale textures with shading painted into the vertex colours; without it sunlit
+    // concrete was nearly white under Remix's sun. The colour goes into the albedo (vertexColorIsBakedLighting off).
+    if (!blended && (vs->remix_flags & 1) && g_cfg.remix_world_colour > 0.0f) {
+        *colour = true;
+        g_remix_world_mix = g_cfg.remix_world_colour;
+    }
     D3DMATRIX world;
     if (!remix_world(vs, world)) return false;
     set_vs(d, nullptr);
@@ -1610,6 +1787,7 @@ bool remix_begin(IDirect3DDevice9 *d, VertexShader *vs, bool game_ps, bool *colo
     if (sky) {
         // Remix's sky shader multiplies by the vertex colour: v3, the program's constant oD0 (the tint), or white.
         *colour = true;
+        g_remix_world_mix = 0.0f;
         g_remix_colour_v3 = (vs->remix_flags & 1) != 0;
         g_remix_const_colour = 0xFFFFFFFF;
         if (!g_remix_colour_v3 && (vs->remix_flags & 4)) {
@@ -1684,7 +1862,8 @@ bool remix_begin(IDirect3DDevice9 *d, VertexShader *vs, bool game_ps, bool *colo
         d->SetTextureStageState(stage, D3DTSS_COLOROP, op);
         d->SetTextureStageState(stage, D3DTSS_COLORARG1, D3DTA_TEXTURE);
         d->SetTextureStageState(stage, D3DTSS_COLORARG2, base);
-        d->SetTextureStageState(stage, D3DTSS_ALPHAOP, op);
+        // The world's vertex alpha is not opacity (alpha-tested geometry would have gone missing): texture alpha only.
+        d->SetTextureStageState(stage, D3DTSS_ALPHAOP, g_remix_world_mix > 0 && tex ? D3DTOP_SELECTARG1 : op);
         d->SetTextureStageState(stage, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
         d->SetTextureStageState(stage, D3DTSS_ALPHAARG2, base);
         d->SetTextureStageState(stage, D3DTSS_TEXCOORDINDEX, stage);
@@ -1704,22 +1883,27 @@ bool remix_begin(IDirect3DDevice9 *d, VertexShader *vs, bool game_ps, bool *colo
     return true;
 }
 
+uint32_t g_remix_post_skipped; // draws that read a rendered frame, not drawn (remix_postfx = 0)
+
 // Once a frame (begin_draw notices a new frame): how many draws went fixed-function, every 10 seconds or so.
 void remix_count_frame()
 {
     uint32_t f = g_frame_count.load();
     if (f == g_remix_frame_logged) return;
+    g_sky_slot = 0;
     if (g_remix_frame_logged != ~0u && f % 600 == 0 && (g_remix_draws || g_remix_shader_draws))
         logf("[remix] frame %u: %u draws fixed-function (%u sky, sky buffers rewritten %u times since the last line), %u HUD (%u "
-             "passes over the frame left on shaders), %u skinned, %u on shaders",
-             f, g_remix_draws, g_remix_sky_draws, g_sky_uploads, g_remix_2d_draws, g_remix_2d_skipped, g_remix_skin_draws,
-             g_remix_shader_draws);
+             "passes over the frame left on shaders), %u particles in 3D, %u skinned, %u on shaders, %u reading a rendered "
+             "frame not drawn",
+             f, g_remix_draws, g_remix_sky_draws, g_sky_uploads, g_remix_2d_draws, g_remix_2d_skipped, g_remix_particle_draws,
+             g_remix_skin_draws, g_remix_shader_draws, g_remix_post_skipped);
     if (f % 600 == 0) g_sky_uploads = 0;
     g_remix_frame_logged = f;
-    g_remix_draws = g_remix_shader_draws = g_remix_sky_draws = g_remix_2d_draws = g_remix_2d_skipped = g_remix_skin_draws = 0;
+    g_remix_draws = g_remix_shader_draws = g_remix_sky_draws = g_remix_2d_draws = g_remix_2d_skipped = g_remix_skin_draws = g_remix_particle_draws = 0;
+    g_remix_post_skipped = 0;
 }
 
-// remix_ok: false where the vertices are not laid out by convert_vertices (immediate mode)
+// remix_ok: false where the vertices cannot be handed to the remix packing
 bool begin_draw(DrawCtx &ctx, bool remix_ok = true)
 {
     IDirect3DDevice9 *d = host3d::dev();
@@ -1751,6 +1935,15 @@ bool begin_draw(DrawCtx &ctx, bool remix_ok = true)
         set_viewport_depth(-1, -1);
         g_remix_sky_viewport = false;
     }
+    // The game's full-screen effects (glare / bloom, colour passes) read its own rasterized frame: under Remix that
+    // frame is the unlit, overbright one, so its glow went over the path-traced picture whatever the exposure.
+    if (g_cfg.remix_mode && !g_cfg.remix_postfx)
+        for (int s = 0; s < 4; s++)
+            if (is_render_target_texture(g_tex_sent[s])) {
+                g_remix_post_skipped++;
+                g_st.draws_skipped++;
+                return false;
+            }
     if (vs_is_fvf(h)) {
         if (h) {
             if (g_remix_world_dirty) { // the game's own fixed-function draws use its WORLD
@@ -1769,7 +1962,7 @@ bool begin_draw(DrawCtx &ctx, bool remix_ok = true)
             ctx.vs = vs;
             ctx.remix = true;
             ctx.remix_skin = vs->remix_kind == 4;
-        } else if (g_cfg.remix_mode && remix_ok && remix_begin_2d(d, vs)) {
+        } else if (g_cfg.remix_mode && remix_ok && remix_begin_2d(d, vs, &ctx.remix_particle)) {
             ctx.path = Path::Prog;
             ctx.vs = vs;
             ctx.remix2d = true;
@@ -1792,7 +1985,14 @@ bool begin_draw(DrawCtx &ctx, bool remix_ok = true)
         g_fog_table_sent = fog_table;
     }
     g_st.draws++;
-    if (g_probe_left) probe_draw();
+    if (g_probe_left)
+        probe_draw(!g_cfg.remix_mode ? "no remix mode"
+                   : ctx.remix_skin   ? "remix: skinned"
+                   : ctx.remix_particle ? "remix: particle rebuilt in 3D"
+                   : ctx.remix2d      ? "remix: HUD"
+                   : ctx.remix        ? (ctx.remix_colour ? "remix: fixed-function with colour" : "remix: fixed-function")
+                   : ctx.path == Path::Prog ? "remix: left on its shader (Remix does not see it)"
+                                            : "remix: game fixed-function");
     return true;
 }
 
@@ -1808,7 +2008,7 @@ const uint8_t *prog_vertices(const DrawCtx &ctx, uint32_t count, uint32_t *strid
     }
     if (ctx.remix2d) {
         set_decl(host3d::dev(), remix2d_decl(ctx.vs));
-        return remix2d_pack(ctx.vs, count, *stride, stride);
+        return remix2d_pack(ctx.vs, count, *stride, stride, ctx.remix_particle);
     }
     if (!ctx.remix) {
         set_decl(host3d::dev(), decl_for(ctx.vs));
@@ -1838,51 +2038,57 @@ const uint8_t *prog_vertices(const DrawCtx &ctx, uint32_t count, uint32_t *strid
 
 // A remix sky draw (g_remix_sky_buffers) from managed vertex / index buffers (they survive device resets) instead of
 // the UP calls; stream 0 and the indices are unbound afterwards, as the UP calls leave them.
-IDirect3DVertexBuffer9 *g_sky_vb;
-IDirect3DIndexBuffer9 *g_sky_ib;
-UINT g_sky_vb_size, g_sky_ib_size;
-// What the buffers hold: the sky's vertices do not change from frame to frame (the camera moves, not the dome), and
-// rewriting a buffer the GPU may still be reading made the CPU wait for it every frame (60 -> ~25 fps under Remix).
-std::vector<uint8_t> g_sky_vb_data, g_sky_ib_data;
+// One set of buffers per sky draw of the frame (the n-th sky draw uses set n): the sky's vertices do not change from
+// frame to frame, but there can be several sky draws (3 in level 0) and with one shared set each draw rewrote it.
+// Rewriting a buffer the GPU may still be reading made the CPU wait for it every frame (60 -> ~25 fps under Remix).
+struct SkyBuffers {
+    IDirect3DVertexBuffer9 *vb = nullptr;
+    IDirect3DIndexBuffer9 *ib = nullptr;
+    UINT vb_size = 0, ib_size = 0;
+    std::vector<uint8_t> vb_data, ib_data;
+};
+SkyBuffers g_sky_sets[8];
 
 bool sky_buffer_draw(D3DPRIMITIVETYPE type, UINT prims, UINT nverts, const void *verts, UINT stride, const uint16_t *idx, UINT nidx)
 {
     IDirect3DDevice9 *d = host3d::dev();
+    SkyBuffers &sb = g_sky_sets[g_sky_slot < 8 ? g_sky_slot : 7];
+    g_sky_slot++;
     UINT vbytes = nverts * stride, ibytes = nidx * 2;
-    if (vbytes > g_sky_vb_size) {
-        if (g_sky_vb) g_sky_vb->Release();
-        g_sky_vb = nullptr;
-        g_sky_vb_size = 0;
-        g_sky_vb_data.clear();
-        if (FAILED(d->CreateVertexBuffer(vbytes, D3DUSAGE_WRITEONLY, 0, D3DPOOL_MANAGED, &g_sky_vb, nullptr))) return false;
-        g_sky_vb_size = vbytes;
+    if (vbytes > sb.vb_size) {
+        if (sb.vb) sb.vb->Release();
+        sb.vb = nullptr;
+        sb.vb_size = 0;
+        sb.vb_data.clear();
+        if (FAILED(d->CreateVertexBuffer(vbytes, D3DUSAGE_WRITEONLY, 0, D3DPOOL_MANAGED, &sb.vb, nullptr))) return false;
+        sb.vb_size = vbytes;
     }
-    if (ibytes > g_sky_ib_size) {
-        if (g_sky_ib) g_sky_ib->Release();
-        g_sky_ib = nullptr;
-        g_sky_ib_size = 0;
-        g_sky_ib_data.clear();
-        if (FAILED(d->CreateIndexBuffer(ibytes, D3DUSAGE_WRITEONLY, D3DFMT_INDEX16, D3DPOOL_MANAGED, &g_sky_ib, nullptr))) return false;
-        g_sky_ib_size = ibytes;
+    if (ibytes > sb.ib_size) {
+        if (sb.ib) sb.ib->Release();
+        sb.ib = nullptr;
+        sb.ib_size = 0;
+        sb.ib_data.clear();
+        if (FAILED(d->CreateIndexBuffer(ibytes, D3DUSAGE_WRITEONLY, D3DFMT_INDEX16, D3DPOOL_MANAGED, &sb.ib, nullptr))) return false;
+        sb.ib_size = ibytes;
     }
     void *p = nullptr;
-    if (g_sky_vb_data.size() != vbytes || memcmp(g_sky_vb_data.data(), verts, vbytes)) {
-        if (FAILED(g_sky_vb->Lock(0, vbytes, &p, 0))) return false;
+    if (sb.vb_data.size() != vbytes || memcmp(sb.vb_data.data(), verts, vbytes)) {
+        if (FAILED(sb.vb->Lock(0, vbytes, &p, 0))) return false;
         memcpy(p, verts, vbytes);
-        g_sky_vb->Unlock();
-        g_sky_vb_data.assign((const uint8_t *)verts, (const uint8_t *)verts + vbytes);
+        sb.vb->Unlock();
+        sb.vb_data.assign((const uint8_t *)verts, (const uint8_t *)verts + vbytes);
         g_sky_uploads++;
     }
-    if (nidx && (g_sky_ib_data.size() != ibytes || memcmp(g_sky_ib_data.data(), idx, ibytes))) {
-        if (FAILED(g_sky_ib->Lock(0, ibytes, &p, 0))) return false;
+    if (nidx && (sb.ib_data.size() != ibytes || memcmp(sb.ib_data.data(), idx, ibytes))) {
+        if (FAILED(sb.ib->Lock(0, ibytes, &p, 0))) return false;
         memcpy(p, idx, ibytes);
-        g_sky_ib->Unlock();
-        g_sky_ib_data.assign((const uint8_t *)idx, (const uint8_t *)idx + ibytes);
+        sb.ib->Unlock();
+        sb.ib_data.assign((const uint8_t *)idx, (const uint8_t *)idx + ibytes);
         g_sky_uploads++;
     }
-    d->SetStreamSource(0, g_sky_vb, 0, stride);
+    d->SetStreamSource(0, sb.vb, 0, stride);
     if (nidx) {
-        d->SetIndices(g_sky_ib);
+        d->SetIndices(sb.ib);
         d->DrawIndexedPrimitive(type, 0, 0, nverts, 0, prims);
         d->SetIndices(nullptr);
     } else {
@@ -2094,7 +2300,28 @@ void draw_immediate(uint32_t prim, const float *verts, uint32_t count, uint32_t 
 {
     perf::Scope perf_scope(perf::kDraw);
     DrawCtx ctx;
-    if (!begin_draw(ctx, false)) return;
+    g_draw_api = "immediate";
+    bool ok = begin_draw(ctx, true);
+    g_draw_api = "buffer";
+    if (!ok) return;
+    if (ctx.path == Path::Prog && ctx.remix) {
+        // Remix mode: the per-element block the remix packing reads (convert_vertices' layout: a float4 per declared
+        // element, in declaration order), from the 16 attribute slots (slot n = register vn). RenderWare draws its
+        // effects (particles, hit debris) in immediate mode.
+        uint32_t ne = ctx.vs->num_elements;
+        if (g_conv.size() < (size_t)count * ne * 4) g_conv.resize((size_t)count * ne * 4);
+        for (uint32_t v = 0; v < count; v++)
+            for (uint32_t i = 0; i < ne; i++) memcpy(&g_conv[((size_t)v * ne + i) * 4], verts + v * 64 + (ctx.vs->elements[i].reg & 15) * 4, 16);
+        uint32_t stride = ne * 16;
+        const uint8_t *data = prog_vertices(ctx, count, &stride);
+        draw_up(prim, count, data, stride);
+        static bool noted;
+        if (!noted) {
+            noted = true;
+            logf("[remix] immediate-mode draws go to Remix too (first: shader %p, %u vertices)", ctx.vs, count);
+        }
+        return;
+    }
     if (ctx.path == Path::Prog) { // the 16 attribute slots are exactly the shader's v0-v15
         debug_draw("immediate", ctx, prim, count, verts, 64);
         uint32_t mask = (attr_mask | vs_input_mask(ctx.vs) | 1u) & 0xFFFF, n = 0;

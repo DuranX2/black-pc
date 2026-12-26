@@ -592,3 +592,38 @@ MyMenu / the page timeline), key prompts, the effect probe.
   First test: the gun showed only while moving or firing. The skinned first-person draw is placed at the camera and
   matched the sky test standing still (02D42E80 "sky"), so it went to Remix as sky. The sky test now also requires
   an unskinned program and no depth write (the sky report: write 0).
+- **Particles / effects (for blood):** the hit particles are all drawn from game code 0x0015b8f6 (RenderWare's effects
+  code). Immediate-mode draws now take the 3D remix paths too (draw_immediate rebuilds convert_vertices' per-element
+  block from the 16 attribute slots), not the HUD path (early full-screen quads would make Remix inject early). The
+  instanced program (per-instance offset c[v4.x - 36], a sway along c-92, alpha from the instance index) is drawn with
+  its positions and colours computed on the CPU (kind 5, matched instruction by instruction). The F8 / F7 effect probe
+  now records whether a draw was immediate mode and what remix mode did with it.
+- **Particles in 3D (remix_particles = 1):** the F8 probe in remix mode showed every hit particle (from 0x15B8F6) going
+  through the sprite renderer 0x2AC1E as a screen-space draw (classified HUD): BLACK projects its particles on the CPU,
+  so under Remix they were flat UI. A screen-space draw with depth testing on (the HUD has it off) is now put back in
+  the world: (pos x a + b - vpOffset) / vpScale per axis gives normalised device coordinates, times the full inverse of
+  VIEW x PROJECTION, divided by w (tested: points 20-70 m away come back within 2 mm from 24-bit-scale depths), drawn
+  with WORLD = identity, the game's camera, texture x vertex colour and alpha. Sky draws (3 in level 0) now get one
+  buffer set each (with one shared set each draw rewrote it: the stall again).
+  First test: smoke and fire became lit 3D objects, but the HUD and the menus are depth-tested too: every HUD draw
+  went into the world (frame log: 0 HUD, 134 particles) and the menus were zoomed in with wrong colours. Particles
+  are now the sprites drawn while the particle code's return address 0x15B8F6 is on the stack (the HUD comes from
+  0xD4CA1 through the same sprite flush 0x2AC1E).
+- **Straight into a mission** (`--start-mission N` 1-8, `--difficulty D` 0-3 default 1; src/autostart.cpp; Black_PC\
+  remix_level.bat [mission] [difficulty] for the Remix copy): on every front-end update it presses START on PressStart,
+  IntroCredits and BlackIntroSequence (every 1.5 s, through a thread-safe slot in xinput.cpp), then on the title menu
+  blacktitlemenu2 calls LevelSelect FUN_0011B890 (mission index) and SelectedDifficulty FUN_00124F00 as CONTINUE LAST
+  GAME does, then presses START on FMVPlayer (the mission's opening movie) until play. memcardmessage is left alone.
+- **Fixes and settings after the particle work (2026-12-25)**: spikes on dead bodies: the skinned programs weight all
+  four bones (v1.x..w) and fixed-function takes the last as 1 - the others, so an unused slot's junk index got the
+  remainder; a zero-weight slot now uses the vertex's main bone. Settings (black.ini): remix_particle_alpha (0.5,
+  opacity scale; stacked as path-traced layers smoke was a solid cloud), remix_world_colour (0; only a few programs
+  have v3: the world's main programs light by spherical harmonics from the normal, oD0 = c-91 x SH(n), no painted
+  shading), remix_postfx (0: skip draws that sample a rendered frame; tested, not the cause of the brightness).
+  rtx.conf: rtx.enableIndirectAlphaBlendShadows = False stopped the slowdown in heavy smoke.
+- **Brightness: unsolved, RTX parked.** Outdoors stays blown out while interiors respond. Tried: tonemap.exposureBias
+  (affects the global tonemapper only; the local one uses rtx.localtonemap.exposure), auto exposure off (outdoor
+  right, interiors black), auto exposure on with evMin/evMax, mean metering and a weight curve de-weighting dark
+  pixels (better), localtonemap.highlights 6, the sun 30% weaker (no visible change), the game's full-screen effects
+  off (no change). Not tried: an instrumented exposure readout, a tonemapper other than local, darker albedo by
+  texture replacement.
