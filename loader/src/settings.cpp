@@ -82,6 +82,8 @@ void settings_load()
         else if (k == "remix_world_colour") g_cfg.remix_world_colour = std::clamp(v, 0.0f, 1.0f);
         else if (k == "remix_particle_alpha") g_cfg.remix_particle_alpha = std::clamp(v, 0.0f, 1.0f);
         else if (k == "remix_postfx") g_cfg.remix_postfx = v != 0;
+        else if (k == "soft_particles") g_cfg.soft_particles = std::clamp(v, 0.0f, 10.0f);
+        else if (k == "blood_stains") g_cfg.blood_stains = v != 0;
         else if (k == "remix_particle_lift") g_cfg.remix_particle_lift = std::clamp(v, 0.0f, 1.0f);
         else if (k == "key_prompts") g_cfg.key_prompts = v != 0;
         else if (k == "fast_menus") g_cfg.fast_menus = v != 0;
@@ -133,6 +135,8 @@ void settings_save()
     fprintf(f, "remix_world_colour = %.2f\n", g_cfg.remix_world_colour);
     fprintf(f, "remix_particle_alpha = %.2f\n", g_cfg.remix_particle_alpha);
     fprintf(f, "remix_postfx = %d\n", g_cfg.remix_postfx ? 1 : 0);
+    fprintf(f, "soft_particles = %.2f\n", g_cfg.soft_particles);
+    fprintf(f, "blood_stains = %d\n", g_cfg.blood_stains ? 1 : 0);
     fprintf(f, "fast_menus = %d\n", g_cfg.fast_menus ? 1 : 0);
     fprintf(f, "weapon_buffers_mb = %u\n", g_cfg.buf_mb);
     fprintf(f, "lean_angle = %.1f\nlean_offset = %.3f\n", g_cfg.lean_angle, g_cfg.lean_offset);

@@ -3,6 +3,7 @@
 // was last sent).
 #include "d3d/draw.h"
 
+#include "d3d/compiler.h"
 #include "d3d/device.h"
 #include "d3d/dispatch.h"
 #include "d3d/host.h"
@@ -16,6 +17,7 @@
 
 #include <intrin.h> // _AddressOfReturnAddress (VS 2022 does not bring it in through the other headers)
 #include <wincodec.h>
+#include <sys/stat.h>
 
 #include <algorithm>
 #include <cmath>
@@ -263,6 +265,158 @@ template <typename F> void ts_on_change(int s, int t, F apply)
     apply(v);
 }
 
+// ---- Texture replacements (port folder fx_textures\<hash>.png, the hash as the F8 log prints it, 16 hex digits;
+// any size, with alpha): drawn in place of the game's texture with that top mip level. Re-read when a file in the
+// folder is added, removed or changed (checked every 60 frames). For the effect textures (DXT1 / DXT3 / DXT5).
+uint64_t texture_hash(const Resource *r);
+
+struct FxTexture {
+    std::wstring file;
+    IDirect3DTexture9 *tex = nullptr; // loaded on first use; kept when the folder is re-read (stages may hold it)
+    bool tried = false;
+};
+std::unordered_map<uint64_t, FxTexture> g_fx_textures;
+// host texture -> its replacement (null: none), so a texture is hashed once, not every draw. Checked against the
+// texture's address, format and first bytes: a host texture's pointer can come back for another texture (a new level).
+struct FxTextureFor {
+    IDirect3DTexture9 *rep;
+    uint32_t data, format;
+    uint8_t head[32];
+};
+std::unordered_map<IDirect3DBaseTexture9 *, FxTextureFor> g_fx_texture_for;
+
+// n bytes from p into out; false if the memory cannot be read. No C++ objects here (__try).
+bool copy_guest_bytes(const uint8_t *p, uint32_t n, uint8_t *out)
+{
+    __try {
+        memcpy(out, p, n);
+        return true;
+    } __except (1) {
+        return false;
+    }
+}
+
+// fx_textures\*.png as a signature (names, sizes, times): a change re-reads the folder
+std::wstring fx_texture_dir() { return g_cfg.port_dir.empty() ? L"fx_textures" : g_cfg.port_dir + L"\\fx_textures"; }
+
+void fx_textures_rescan()
+{
+    static uint32_t s_checked = ~0u;
+    static std::wstring s_sig = L"?";
+    uint32_t f = g_frame_count.load();
+    if (s_checked != ~0u && f - s_checked < 60) return;
+    s_checked = f;
+    std::wstring dir = fx_texture_dir(), sig;
+    std::vector<std::pair<uint64_t, std::wstring>> found;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((dir + L"\\*.png").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            wchar_t buf[96];
+            swprintf(buf, 96, L"%ls %u %u %u;", fd.cFileName, fd.nFileSizeLow, fd.ftLastWriteTime.dwLowDateTime,
+                     fd.ftLastWriteTime.dwHighDateTime);
+            sig += buf;
+            unsigned long long hash = 0;
+            if (wcslen(fd.cFileName) >= 16 && swscanf(fd.cFileName, L"%16llx", &hash) == 1 && hash)
+                found.push_back({hash, dir + L"\\" + fd.cFileName});
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    if (sig == s_sig) return;
+    s_sig = sig;
+    for (auto &e : g_fx_textures) e.second.tried = true; // old entries stay alive but unused
+    std::unordered_map<uint64_t, FxTexture> next;
+    for (auto &fh : found) next[fh.first].file = fh.second;
+    for (auto &e : g_fx_textures)
+        if (e.second.tex) next[0x8000000000000000ull ^ (uintptr_t)e.second.tex].tex = e.second.tex; // keep alive
+    g_fx_textures.swap(next);
+    g_fx_texture_for.clear();
+    logf("[fxtex] fx_textures: %zu replacement textures", found.size());
+}
+
+// A PNG as a managed A8R8G8B8 texture with a full box-filtered mip chain, or null.
+IDirect3DTexture9 *load_png_texture(IDirect3DDevice9 *d, const std::wstring &file)
+{
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    IWICImagingFactory *f = nullptr;
+    IWICBitmapDecoder *dec = nullptr;
+    IWICBitmapFrameDecode *fr = nullptr;
+    IWICFormatConverter *cv = nullptr;
+    UINT w = 0, h = 0;
+    std::vector<uint32_t> px;
+    if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f))) &&
+        SUCCEEDED(f->CreateDecoderFromFilename(file.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec)) &&
+        SUCCEEDED(dec->GetFrame(0, &fr)) && SUCCEEDED(f->CreateFormatConverter(&cv)) &&
+        SUCCEEDED(cv->Initialize(fr, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0,
+                                 WICBitmapPaletteTypeCustom)) &&
+        SUCCEEDED(cv->GetSize(&w, &h)) && w && h && w <= 4096 && h <= 4096) {
+        px.resize((size_t)w * h);
+        if (FAILED(cv->CopyPixels(nullptr, w * 4, w * h * 4, (BYTE *)px.data()))) px.clear();
+    }
+    if (cv) cv->Release();
+    if (fr) fr->Release();
+    if (dec) dec->Release();
+    if (f) f->Release();
+    if (px.empty()) {
+        logf("[fxtex] could not read %ls", file.c_str());
+        return nullptr;
+    }
+    IDirect3DTexture9 *t = nullptr;
+    if (FAILED(d->CreateTexture(w, h, 0, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &t, nullptr))) return nullptr;
+    for (DWORD lv = 0; lv < t->GetLevelCount(); lv++) {
+        D3DLOCKED_RECT lr;
+        if (FAILED(t->LockRect(lv, &lr, nullptr, 0))) break;
+        for (UINT y = 0; y < h; y++) memcpy((uint8_t *)lr.pBits + (size_t)y * lr.Pitch, &px[(size_t)y * w], w * 4);
+        t->UnlockRect(lv);
+        if (w == 1 && h == 1) break;
+        UINT nw = w > 1 ? w / 2 : 1, nh = h > 1 ? h / 2 : 1; // the next level: 2x2 averages (edges clamped)
+        std::vector<uint32_t> n((size_t)nw * nh);
+        for (UINT y = 0; y < nh; y++)
+            for (UINT x = 0; x < nw; x++) {
+                uint32_t sum[4] = {0, 0, 0, 0};
+                for (UINT k = 0; k < 4; k++) {
+                    UINT sx = std::min(w - 1, 2 * x + (k & 1)), sy = std::min(h - 1, 2 * y + (k >> 1));
+                    uint32_t c = px[(size_t)sy * w + sx];
+                    for (int b = 0; b < 4; b++) sum[b] += (c >> (8 * b)) & 0xFF;
+                }
+                uint32_t c = 0;
+                for (int b = 0; b < 4; b++) c |= ((sum[b] + 2) / 4) << (8 * b);
+                n[(size_t)y * nw + x] = c;
+            }
+        px.swap(n);
+        w = nw;
+        h = nh;
+    }
+    logf("[fxtex] loaded %ls", file.c_str());
+    return t;
+}
+
+// The replacement for the game texture r (host copy t), or null.
+IDirect3DTexture9 *fx_texture_replacement(IDirect3DDevice9 *d, Resource *r, IDirect3DBaseTexture9 *t)
+{
+    fx_textures_rescan();
+    if (g_fx_textures.empty() || !t) return nullptr;
+    const PixelContainer *pc = (const PixelContainer *)r;
+    FxTextureFor key = {nullptr, pc->Data, pc->Format, {}};
+    if (!copy_guest_bytes((const uint8_t *)phys_to_virt(pc->Data), sizeof key.head, key.head)) return nullptr;
+    auto it = g_fx_texture_for.find(t);
+    if (it != g_fx_texture_for.end() && it->second.data == key.data && it->second.format == key.format &&
+        !memcmp(it->second.head, key.head, sizeof key.head))
+        return it->second.rep;
+    IDirect3DTexture9 *rep = nullptr;
+    auto e = g_fx_textures.find(texture_hash(r));
+    if (e != g_fx_textures.end() && !e->second.file.empty()) {
+        if (!e->second.tried) {
+            e->second.tried = true;
+            e->second.tex = load_png_texture(d, e->second.file);
+        }
+        rep = e->second.tex;
+    }
+    key.rep = rep;
+    g_fx_texture_for[t] = key;
+    return rep;
+}
+
 void apply_texture_stages(IDirect3DDevice9 *d, bool fixed_function_pixels)
 {
     for (int s = 0; s < 4; s++) {
@@ -277,7 +431,10 @@ void apply_texture_stages(IDirect3DDevice9 *d, bool fixed_function_pixels)
                      r->Data == backbuffer_data() ? "the BACK BUFFER" : r->Data == depthbuffer_data() ? "the DEPTH BUFFER" : "a render target",
                      r, r->Data, w, h, (((PixelContainer *)r)->Format >> FMT_FORMAT_SHIFT) & 0xFF);
             }
-            if (!t) t = host_texture(r, g_st.palettes[s]);
+            if (!t) {
+                t = host_texture(r, g_st.palettes[s]);
+                if (IDirect3DTexture9 *rep = fx_texture_replacement(d, r, t)) t = rep;
+            }
         }
         if (t != g_tex_sent[s]) {
             d->SetTexture(s, t);
@@ -690,7 +847,26 @@ std::string game_callers(const uint32_t *sp)
 struct ProbeEntry {
     uint32_t draws = 0, frames = 0, last_frame = ~0u;
     std::string tex0, tex1;
+    std::string combiner; // the pixel combiner's stage 0 inputs / outputs, constants and final combiner (first draw)
+    std::string verts;    // the first vertices of the first draw, as converted (float4 per declared input)
+    std::string tmpl;     // a particle draw's emitter template (FUN_0015B380's second argument), its first bytes
 };
+
+// A particle draw: FUN_0015B380 (called from 0x175D5F, returning to 0x175D64) draws an emitter's particles and
+// calls the sprite flush from 0x15B8F1. Its frame is found by that return address above the flush's; the template
+// is its second argument ([ebp + 0xC], ebp = the slot below the return address). 0 if not a particle draw.
+uint32_t particle_template(const uint32_t *sp)
+{
+    static const uint32_t ret_flush = xbe_va(0x0015B8F6), ret_draw = xbe_va(0x00175D64);
+    const uint32_t *top = (const uint32_t *)((NT_TIB *)NtCurrentTeb())->StackBase;
+    const uint32_t *p = sp;
+    while (p < top && p < sp + 0x400 && *p != ret_flush) p++;
+    if (p >= top || p >= sp + 0x400) return 0;
+    for (const uint32_t *q = p; q < top && q < p + 0x200; q++)
+        if (*q == ret_draw && q + 2 < top) return q[2];
+    return 0;
+}
+ProbeEntry *g_probe_last; // the entry of the current draw (prog_vertices adds its vertices), or null
 std::unordered_map<std::string, ProbeEntry> g_probe;
 uint32_t g_probe_left, g_probe_number;
 bool g_probe_all; // F7: opaque draws too
@@ -711,6 +887,8 @@ bool probe_bytes(const uint8_t *p, char *out)
     }
 }
 
+uint64_t texture_hash(const Resource *r);
+
 std::string probe_texture(const Resource *r)
 {
     if (!r || !r->Data) return "none";
@@ -721,8 +899,116 @@ std::string probe_texture(const Resource *r)
     char bytes[49];
     if (!probe_bytes((const uint8_t *)phys_to_virt(pc->Data), bytes)) strcpy(bytes, "(unreadable)");
     char head[160];
-    snprintf(head, sizeof head, "data %08x fmt 0x%02x %ux%u lv %u bytes %s", pc->Data, fmt, w, h, levels, bytes);
+    snprintf(head, sizeof head, "data %08x fmt 0x%02x %ux%u lv %u hash %016llx bytes %s", pc->Data, fmt, w, h, levels,
+             (unsigned long long)texture_hash(r), bytes);
     return head;
+}
+
+// FNV-1a 64 of the n bytes at p into *out; false if the memory cannot be read. No C++ objects here (__try).
+bool hash_bytes(const uint8_t *p, uint32_t n, uint64_t *out)
+{
+    uint64_t h = 14695981039346656037ull;
+    __try {
+        for (uint32_t i = 0; i < n; i++) h = (h ^ p[i]) * 1099511628211ull;
+    } __except (1) {
+        return false;
+    }
+    *out = h;
+    return true;
+}
+
+// A texture's top mip level hashed (DXT1 / DXT3 / DXT5 only: the effect textures), 0 for anything else. The same
+// bytes as in the game's files (LevelDat texture records: block data from the name + 0x3C), so a texture is named
+// across levels and sessions, unlike its address.
+uint64_t texture_hash(const Resource *r)
+{
+    if (!r || !r->Data) return 0;
+    const PixelContainer *pc = (const PixelContainer *)r;
+    uint32_t fmt = (pc->Format >> FMT_FORMAT_SHIFT) & 0xFF;
+    uint32_t w = 1u << ((pc->Format >> FMT_USIZE_SHIFT) & 0xF), h = 1u << ((pc->Format >> FMT_VSIZE_SHIFT) & 0xF);
+    uint32_t blocks = ((w + 3) / 4) * ((h + 3) / 4);
+    uint32_t n = fmt == 0x0C ? blocks * 8 : (fmt == 0x0E || fmt == 0x0F) ? blocks * 16 : 0;
+    uint64_t v = 0;
+    if (!n || !hash_bytes((const uint8_t *)phys_to_virt(pc->Data), n, &v)) return 0;
+    return v;
+}
+
+// texture_hash, remembered per texture address and checked against its first bytes (a level reloads others there)
+uint64_t texture_hash_cached(const Resource *r)
+{
+    if (!r || !r->Data) return 0;
+    struct Entry {
+        uint8_t head[32];
+        uint64_t hash;
+    };
+    static std::unordered_map<uint32_t, Entry> cache;
+    const PixelContainer *pc = (const PixelContainer *)r;
+    uint8_t head[32];
+    if (!copy_guest_bytes((const uint8_t *)phys_to_virt(pc->Data), sizeof head, head)) return 0;
+    uint32_t key = pc->Data ^ (pc->Format * 2654435761u);
+    auto it = cache.find(key);
+    if (it != cache.end() && !memcmp(it->second.head, head, sizeof head)) return it->second.hash;
+    Entry e;
+    memcpy(e.head, head, sizeof head);
+    e.hash = texture_hash(r);
+    cache[key] = e;
+    return e.hash;
+}
+
+bool from_particle_code(const uint32_t *sp);
+
+// ---- Particle tints (fx_tint.txt next to black.exe; re-read when it changes): particles whose texture hash is
+// listed get their vertex colour replaced (r g b, 0-1) and their opacity scaled. The colour a particle is drawn
+// with is texture x the colour the game gives it at spawn (enemy hit debris: black or near black), so recolouring
+// the textures alone changed nothing. Lines: <hash, 16 hex digits> <r> <g> <b> [opacity scale] [# comment].
+struct FxTint {
+    uint64_t hash;
+    float rgb[3], alpha;
+};
+std::vector<FxTint> g_fx_tints;
+const FxTint *g_fx_tint_draw; // the tint of the current draw (prog_vertices applies it), or null
+uint32_t g_fx_tinted;         // draws tinted, for the probe
+
+void fx_tint_reload()
+{
+    static uint32_t s_checked = ~0u;
+    static __int64 s_mtime = -1;
+    uint32_t f = g_frame_count.load();
+    if (s_checked != ~0u && f - s_checked < 60) return;
+    s_checked = f;
+    // In the port folder (the working directory is the game's by now, like black.ini's: settings.cpp)
+    std::wstring path = g_cfg.port_dir.empty() ? L"fx_tint.txt" : g_cfg.port_dir + L"\\fx_tint.txt";
+    struct _stat64 st;
+    __int64 mtime = _wstat64(path.c_str(), &st) == 0 ? st.st_mtime : 0;
+    if (mtime == s_mtime) return;
+    s_mtime = mtime;
+    g_fx_tints.clear();
+    FILE *fp = mtime ? _wfopen(path.c_str(), L"r") : nullptr;
+    if (!fp) return;
+    char line[256];
+    while (fgets(line, sizeof line, fp)) {
+        if (char *c = strchr(line, '#')) *c = 0;
+        FxTint t = {0, {1, 1, 1}, 1.0f};
+        unsigned long long h = 0;
+        int n = sscanf(line, "%llx %f %f %f %f", &h, &t.rgb[0], &t.rgb[1], &t.rgb[2], &t.alpha);
+        if (n < 4) continue;
+        t.hash = h;
+        g_fx_tints.push_back(t);
+    }
+    fclose(fp);
+    logf("[fxtint] fx_tint.txt: %zu particle tints", g_fx_tints.size());
+}
+
+// For begin_draw: the tint for this draw (a blended particle with a listed texture), or null.
+const FxTint *fx_tint_for_draw(const uint32_t *sp)
+{
+    fx_tint_reload();
+    if (g_fx_tints.empty() || !render_state()[XRS_ALPHABLENDENABLE]) return nullptr;
+    uint64_t h = texture_hash(g_st.textures[0]);
+    if (!h) return nullptr;
+    for (const FxTint &t : g_fx_tints)
+        if (t.hash == h) return from_particle_code(sp) ? &t : nullptr;
+    return nullptr;
 }
 
 const char *g_draw_api = "buffer"; // the probe: "immediate" while draw_immediate runs
@@ -730,17 +1016,36 @@ const char *g_draw_api = "buffer"; // the probe: "immediate" while draw_immediat
 void probe_draw(const char *remix)
 {
     const uint32_t *rs = render_state();
+    g_probe_last = nullptr;
     if (!rs[XRS_ALPHABLENDENABLE] && !g_probe_all) return;
     std::string from = game_callers((const uint32_t *)_AddressOfReturnAddress());
     char key[768];
-    snprintf(key, sizeof key, "from %s | tex0 %08x tex1 %08x | ps 0x%x vs 0x%x | blend %u 0x%x/0x%x op 0x%x | z write %u | %s draw, %s",
-             from.c_str(), g_st.textures[0] ? g_st.textures[0]->Data : 0, g_st.textures[1] ? g_st.textures[1]->Data : 0,
+    uint32_t tmpl = particle_template((const uint32_t *)_AddressOfReturnAddress());
+    snprintf(key, sizeof key, "template %08x from %s | tex0 %08x tex1 %08x | ps 0x%x vs 0x%x | blend %u 0x%x/0x%x op 0x%x | z write %u | %s draw, %s",
+             tmpl, from.c_str(), g_st.textures[0] ? g_st.textures[0]->Data : 0, g_st.textures[1] ? g_st.textures[1]->Data : 0,
              g_st.pixel_shader, g_st.vertex_shader, rs[XRS_ALPHABLENDENABLE], rs[XRS_SRCBLEND], rs[XRS_DESTBLEND],
              rs[XRS_BLENDOP], rs[XRS_ZWRITEENABLE], g_draw_api, remix);
     ProbeEntry &e = g_probe[key];
     if (!e.draws) {
         e.tex0 = probe_texture(g_st.textures[0]);
         e.tex1 = probe_texture(g_st.textures[1]);
+        char cb[256];
+        snprintf(cb, sizeof cb, "stages %u, rgb in 0x%08x out 0x%08x, alpha in 0x%08x out 0x%08x, c0 0x%08x c1 0x%08x, "
+                 "final 0x%08x 0x%08x (c 0x%08x 0x%08x)", rs[XRS_PSCOMBINERCOUNT] & 0xFF, rs[XRS_PSRGBINPUTS0],
+                 rs[XRS_PSRGBOUTPUTS0], rs[XRS_PSALPHAINPUTS0], rs[XRS_PSALPHAOUTPUTS0], rs[XRS_PSCONSTANT0_0],
+                 rs[XRS_PSCONSTANT1_0], rs[XRS_PSFINALCOMBINERINPUTSABCD], rs[XRS_PSFINALCOMBINERINPUTSEFG],
+                 rs[XRS_PSFINALCOMBINERCONSTANT0], rs[XRS_PSFINALCOMBINERCONSTANT1]);
+        e.combiner = cb;
+        uint8_t tb[0x100];
+        if (tmpl && copy_guest_bytes((const uint8_t *)(uintptr_t)tmpl, sizeof tb, tb)) {
+            static const char kHex[] = "0123456789abcdef";
+            for (int i = 0; i < (int)sizeof tb; i++) {
+                if (i && i % 32 == 0) e.tmpl += " / ";
+                e.tmpl += kHex[tb[i] >> 4];
+                e.tmpl += kHex[tb[i] & 15];
+            }
+        }
+        g_probe_last = &e;
     }
     e.draws++;
     uint32_t f = g_frame_count.load();
@@ -861,6 +1166,7 @@ void fxprobe_frame_end()
     bool down = f7 || f8;
     if (down && !s_was_down && !g_probe_left) {
         g_probe.clear();
+        g_probe_last = nullptr;
         g_probe_left = 120;
         g_probe_all = f7;
         logf("[fxprobe] capture %u started: %u frames, %s", ++g_probe_number, g_probe_left,
@@ -877,9 +1183,13 @@ void fxprobe_frame_end()
         logf("[fxprobe]   %u frames, %u draws: %s", e.frames, e.draws, key.c_str());
         logf("[fxprobe]       tex0 %s", e.tex0.c_str());
         if (e.tex1 != "none") logf("[fxprobe]       tex1 %s", e.tex1.c_str());
+        logf("[fxprobe]       combiner %s", e.combiner.c_str());
+        if (!e.verts.empty()) logf("[fxprobe]       vertices %s", e.verts.c_str());
+        if (!e.tmpl.empty()) logf("[fxprobe]       template bytes %s", e.tmpl.c_str());
     }
     logf("[fxprobe] capture %u done", g_probe_number);
     g_probe.clear();
+    g_probe_last = nullptr;
 }
 
 // After a fullscreen pass: set everything again at the next draw instead of trusting the state block's restore
@@ -1904,11 +2214,358 @@ void remix_count_frame()
 }
 
 // remix_ok: false where the vertices cannot be handed to the remix packing
+// ---- Soft particles (black.ini soft_particles, metres): a particle fades out where it nears the surface behind it
+// instead of cutting it in a hard line. For the particle code's sprites drawn with the particle combiner (texture
+// x diffuse, colour and alpha): the same combiner as a pixel shader that also reads the scene depth (copied once a
+// frame, device.cpp scene_depth_copy) at the pixel, both depths made linear with the game's projection (row
+// vector: ndc z = (z _33 + _43) / (z _34 + _44)), the alpha scaled by their distance / soft_particles.
+const char kSoftPS[] =
+    "sampler2D tex0 : register(s0);\n"
+    "sampler2D scene : register(s3);\n"
+    "float4 proj : register(c28);\n" // _33 _43 _34 _44
+    "float4 zr : register(c29);\n"   // MinZ, 1 / (MaxZ - MinZ), 1 / fade distance, 0
+    "float4 uvm : register(c30);\n"  // ndc -> uv of the depth copy: scale x y, offset x y
+    "struct PSIn { float4 d0 : COLOR0; float4 t0 : TEXCOORD0; float4 t3 : TEXCOORD3; };\n"
+    "float lin(float z) { return (proj.y - z * proj.w) / (z * proj.z - proj.x); }\n"
+    "float4 main(PSIn I) : COLOR0 {\n"
+    "  float4 c = saturate(tex2D(tex0, I.t0.xy) * I.d0);\n"
+    "  float2 ndc = I.t3.xy / I.t3.w;\n"
+    "  float zs = (tex2D(scene, ndc * uvm.xy + uvm.zw).r - zr.x) * zr.y;\n"
+    "  float zf = I.t3.z / I.t3.w;\n"
+    "  c.a *= saturate((lin(zs) - lin(zf)) * zr.z);\n"
+    "  return c;\n"
+    "}\n";
+IDirect3DPixelShader9 *g_soft_ps;
+bool g_soft_ps_failed;
+uint32_t g_soft_draws; // particle draws softened so far
+
+// For begin_draw on the shader path: a particle draw to soften gets the soft vertex shader (*hv), the soft pixel
+// shader, the depth copy in stage 3 and its constants. False (nothing changed) for any other draw.
+bool soft_particle_draw(IDirect3DDevice9 *d, VertexShader *vs, IDirect3DPixelShader9 *hps, const uint32_t *sp,
+                        IDirect3DVertexShader9 **hv)
+{
+    if (g_cfg.soft_particles <= 0.0f || !hps || g_soft_ps_failed) return false;
+    const uint32_t *rs = render_state();
+    // the particle combiner exactly (r0 = t0 x v0, colour and alpha; no final combiner), blended, no depth writes
+    if (!rs[XRS_ALPHABLENDENABLE] || rs[XRS_ZWRITEENABLE] || (rs[XRS_PSCOMBINERCOUNT] & 0xFF) != 1 ||
+        rs[XRS_PSRGBINPUTS0] != 0xC8C40000 || rs[XRS_PSRGBOUTPUTS0] != 0xC0 || rs[XRS_PSALPHAINPUTS0] != 0xD8D41010 ||
+        rs[XRS_PSALPHAOUTPUTS0] != 0xC0 || rs[XRS_PSFINALCOMBINERINPUTSABCD] || rs[XRS_PSFINALCOMBINERINPUTSEFG])
+        return false;
+    const D3DMATRIX &p = g_st.transforms[1];
+    if (p._34 == 0.0f || !from_particle_code(sp)) return false; // a perspective camera, and the particle code
+    IDirect3DVertexShader9 *sv = vs_host_shader_soft(vs);
+    if (!sv) return false;
+    if (!g_soft_ps) {
+        ID3DBlob *code = nullptr, *errors = nullptr;
+        if (SUCCEEDED(xd3d::compile(kSoftPS, sizeof kSoftPS - 1, "softps", nullptr, nullptr, "main", "ps_2_0",
+                                    D3DCOMPILE_OPTIMIZATION_LEVEL2, 0, &code, &errors)))
+            d->CreatePixelShader((const DWORD *)code->GetBufferPointer(), &g_soft_ps);
+        else
+            logf("[soft] pixel shader: %s", errors ? (const char *)errors->GetBufferPointer() : "?");
+        if (code) code->Release();
+        if (errors) errors->Release();
+        if (!g_soft_ps) {
+            g_soft_ps_failed = true;
+            return false;
+        }
+        logf("[soft] soft particles on: fade within %.2f of the surface behind; projection _33 %g _43 %g _34 %g _44 %g",
+             g_cfg.soft_particles, p._33, p._43, p._34, p._44);
+    }
+    IDirect3DTexture9 *depth = scene_depth_copy(); // a full-screen pass the first time in a frame (state restored)
+    if (!depth) return false;
+    D3DSURFACE_DESC dd;
+    depth->GetLevelDesc(0, &dd);
+    D3DVIEWPORT9 v;
+    d->GetViewport(&v);
+    float span = v.MaxZ - v.MinZ;
+    float c[12] = {p._33, p._43, p._34, p._44,
+                   v.MinZ, span > 1e-6f ? 1.0f / span : 1.0f, 1.0f / g_cfg.soft_particles, 0.0f,
+                   v.Width * 0.5f / dd.Width, -(v.Height * 0.5f) / dd.Height, (v.X + v.Width * 0.5f) / dd.Width,
+                   (v.Y + v.Height * 0.5f) / dd.Height};
+    d->SetPixelShaderConstantF(28, c, 3);
+    set_ps(d, g_soft_ps);
+    d->SetTexture(3, depth);
+    g_tex_sent[3] = depth; // the stage cache: the next draw puts its own texture back
+    d->SetSamplerState(3, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+    d->SetSamplerState(3, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+    d->SetSamplerState(3, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+    d->SetSamplerState(3, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+    d->SetSamplerState(3, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+    for (int t : {0, 1, 3, 4, 5}) g_ts_valid[3][t] = false; // sampler states the stage cache sends again
+    *hv = sv;
+    g_soft_draws++;
+    return true;
+}
+
+
+// ---- Blood stains (black.ini blood_stains): when an enemy-hit particle (texture clothbits) spawns, a projector box is
+// placed behind the hit point along the line from the camera, in world space; every frame (at the first particle
+// draw, after the opaque scene) each box is drawn as a deferred decal: each pixel's world position is rebuilt from
+// the scene depth, and where it falls inside a box the surface is multiplied by a splat from fx_textures\stains.png
+// (4 x 8 tiles). So the spray lands on whatever wall or floor is behind the enemy, even one hidden by the enemy when
+// it was hit, follows corners and steps, and is lit like the surface. Kept up to 96, the oldest replaced.
+constexpr uint64_t kBloodTextureHash = 0x8eb857a9d146436cull; // clothbits: the debris of bullet hits on enemies
+
+struct Stain {
+    double w2d[4][4]; // world (row vector) -> box space, the box -1..1
+    float tile[4];    // atlas uv scale and offset
+    float strength;
+};
+std::vector<Stain> g_stains;
+size_t g_stain_next;
+struct RecentHit {
+    float p[3], t;
+};
+std::vector<RecentHit> g_recent_hits;
+IDirect3DPixelShader9 *g_stain_ps;
+IDirect3DTexture9 *g_stain_tex;
+bool g_stain_tried;
+uint32_t g_stains_frame = ~0u;
+uint32_t g_stain_seed = 12345;
+
+float stain_rand() // 0..1
+{
+    g_stain_seed = g_stain_seed * 1664525u + 1013904223u;
+    return (g_stain_seed >> 8) * (1.0f / 16777216.0f);
+}
+
+const char kStainPS[] =
+    "sampler2D scene : register(s0);\n"
+    "sampler2D atlas : register(s1);\n"
+    "float4x4 M : register(c0);\n"   // ndc (x, y, z, 1) -> box space (row vector)
+    "float4 zr : register(c4);\n"    // MinZ, 1 / (MaxZ - MinZ)
+    "float4 uvm : register(c5);\n"   // ndc -> uv of the depth copy
+    "float4 tile : register(c6);\n"  // atlas uv scale xy, offset zw
+    "float4 col : register(c7);\n"   // w: strength
+    "float4 main(float2 ndc : TEXCOORD0) : COLOR0 {\n"
+    "  float z = (tex2D(scene, ndc * uvm.xy + uvm.zw).r - zr.x) * zr.y;\n"
+    "  float4 q = mul(float4(ndc, z, 1), M);\n"
+    "  q.xyz /= q.w;\n"
+    "  clip(1 - abs(q.xyz));\n"
+    "  float4 s = tex2D(atlas, (q.xy * float2(0.5, -0.5) + 0.5) * tile.xy + tile.zw);\n"
+    "  float a = s.a * col.a * saturate((1 - abs(q.z)) * 3);\n"
+    "  return float4(lerp(float3(1, 1, 1), s.rgb * 2.5, a), 1);\n"
+    "}\n";
+
+// The particle code's frame (see particle_template): the slot of its return address, or null.
+const uint32_t *particle_frame(const uint32_t *sp)
+{
+    static const uint32_t ret_flush = xbe_va(0x0015B8F6), ret_draw = xbe_va(0x00175D64);
+    const uint32_t *top = (const uint32_t *)((NT_TIB *)NtCurrentTeb())->StackBase;
+    const uint32_t *p = sp;
+    while (p < top && p < sp + 0x400 && *p != ret_flush) p++;
+    if (p >= top || p >= sp + 0x400) return nullptr;
+    for (const uint32_t *q = p; q < top && q < p + 0x200; q++)
+        if (*q == ret_draw && q + 3 < top) return q;
+    return nullptr;
+}
+
+// The camera position (inverse VIEW's translation), false without a usable VIEW.
+bool camera_position(double c[3])
+{
+    M4d vi;
+    if (!invert(from_d3d(g_st.transforms[0]), vi)) return false;
+    for (int k = 0; k < 3; k++) c[k] = vi.m[3][k];
+    return true;
+}
+
+void add_stain(const float hit[3])
+{
+    double cam[3];
+    if (!camera_position(cam)) return;
+    double dir[3], len = 0;
+    for (int k = 0; k < 3; k++) len += (dir[k] = hit[k] - cam[k]) * dir[k];
+    len = sqrt(len);
+    if (len < 0.5) return;
+    for (double &x : dir) x /= len;
+    // axes: z along the shot, x and y across it, turned at random about it
+    double up[3] = {0, 1, 0};
+    if (fabs(dir[1]) > 0.9) up[0] = 1, up[1] = 0;
+    double ax[3] = {up[1] * dir[2] - up[2] * dir[1], up[2] * dir[0] - up[0] * dir[2], up[0] * dir[1] - up[1] * dir[0]};
+    double al = sqrt(ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2]);
+    for (double &x : ax) x /= al;
+    double ay[3] = {dir[1] * ax[2] - dir[2] * ax[1], dir[2] * ax[0] - dir[0] * ax[2], dir[0] * ax[1] - dir[1] * ax[0]};
+    double r = stain_rand() * 6.2831853, cr = cos(r), sr = sin(r), bx[3], by[3];
+    for (int k = 0; k < 3; k++) {
+        bx[k] = ax[k] * cr + ay[k] * sr;
+        by[k] = ay[k] * cr - ax[k] * sr;
+    }
+    double half_w = 0.30 + 0.25 * stain_rand(), near_gap = 0.35, half_len = 1.0; // metres
+    double centre[3];
+    for (int k = 0; k < 3; k++) centre[k] = hit[k] + dir[k] * (near_gap + half_len);
+    Stain s{};
+    // world -> box: ((p - centre) . axis) / half size, as a row-vector matrix (axes in columns)
+    const double *axes[3] = {bx, by, dir};
+    double halves[3] = {half_w, half_w, half_len};
+    for (int j = 0; j < 3; j++) {
+        for (int i = 0; i < 3; i++) s.w2d[i][j] = axes[j][i] / halves[j];
+        s.w2d[3][j] = -(centre[0] * axes[j][0] + centre[1] * axes[j][1] + centre[2] * axes[j][2]) / halves[j];
+    }
+    s.w2d[3][3] = 1;
+    int t = (int)(stain_rand() * 32) & 31;
+    s.tile[0] = 0.25f;
+    s.tile[1] = 0.125f;
+    s.tile[2] = (t & 3) * 0.25f;
+    s.tile[3] = (t >> 2) * 0.125f;
+    s.strength = 0.85f + 0.15f * stain_rand();
+    if (g_stains.size() < 96) g_stains.push_back(s);
+    else g_stains[g_stain_next++ % g_stains.size()] = s;
+    static int logged;
+    if (logged++ < 5) logf("[stain] stain %zu at %.2f %.2f %.2f (shot from %.2f m)", g_stains.size(), hit[0], hit[1], hit[2], len);
+}
+
+// For a particle draw: the enemy-hit particles just spawned (age under 2 frames) become stains, one per hit
+// (particles within 0.3 m and 0.3 s of a hit already taken are the same hit).
+void stain_scan_particles(const uint32_t *sp)
+{
+    if (!g_cfg.blood_stains || texture_hash_cached(g_st.textures[0]) != kBloodTextureHash) return;
+    const uint32_t *q = particle_frame(sp);
+    if (!q) return;
+    uint8_t obj[16], ctx[4];
+    if (!copy_guest_bytes((const uint8_t *)(uintptr_t)q[1], 16, obj) ||
+        !copy_guest_bytes((const uint8_t *)(uintptr_t)q[3] + 0x140, 4, ctx))
+        return;
+    uint32_t count, arr;
+    float now;
+    memcpy(&count, obj + 8, 4);
+    memcpy(&arr, obj + 12, 4);
+    memcpy(&now, ctx, 4);
+    if (!arr || count > 4096) return;
+    g_recent_hits.erase(std::remove_if(g_recent_hits.begin(), g_recent_hits.end(),
+                                       [&](const RecentHit &h) { return now - h.t > 0.3f || now < h.t; }),
+                        g_recent_hits.end());
+    for (uint32_t i = 0; i < count; i++) {
+        float p[4];
+        if (!copy_guest_bytes((const uint8_t *)(uintptr_t)(arr + i * 0x30), 16, (uint8_t *)p)) return;
+        float age = now - p[3];
+        if (age < 0 || age > 0.035f) continue;
+        bool seen = false;
+        for (const RecentHit &h : g_recent_hits) {
+            float d2 = 0;
+            for (int k = 0; k < 3; k++) d2 += (p[k] - h.p[k]) * (p[k] - h.p[k]);
+            if (d2 < 0.09f) seen = true;
+        }
+        if (seen) continue;
+        g_recent_hits.push_back({{p[0], p[1], p[2]}, now});
+        add_stain(p);
+    }
+}
+
+// Draws every stain over the scene once a frame (first particle draw: the opaque scene is in the depth buffer).
+// A full-screen pass per stain, limited to its box's screen rectangle; device state saved and restored.
+void draw_stains(IDirect3DDevice9 *d)
+{
+    if (!g_cfg.blood_stains || g_stains.empty()) return;
+    uint32_t f = g_frame_count.load();
+    if (f == g_stains_frame) return;
+    g_stains_frame = f;
+    if (!g_stain_tried) {
+        g_stain_tried = true;
+        std::wstring file = fx_texture_dir() + L"\\stains.png";
+        g_stain_tex = load_png_texture(d, file);
+        ID3DBlob *code = nullptr, *errors = nullptr;
+        if (SUCCEEDED(xd3d::compile(kStainPS, sizeof kStainPS - 1, "stainps", nullptr, nullptr, "main", "ps_2_0",
+                                    D3DCOMPILE_OPTIMIZATION_LEVEL2, 0, &code, &errors)))
+            d->CreatePixelShader((const DWORD *)code->GetBufferPointer(), &g_stain_ps);
+        else
+            logf("[stain] pixel shader: %s", errors ? (const char *)errors->GetBufferPointer() : "?");
+        if (code) code->Release();
+        if (errors) errors->Release();
+        logf("[stain] blood stains %s", g_stain_ps && g_stain_tex ? "on" : "off (no shader or no fx_textures\\stains.png)");
+    }
+    if (!g_stain_ps || !g_stain_tex) return;
+    IDirect3DTexture9 *depth = scene_depth_copy();
+    if (!depth) return;
+    M4d vp = mul(from_d3d(g_st.transforms[0]), from_d3d(g_st.transforms[1])), ivp;
+    if (!invert(vp, ivp)) return;
+    D3DSURFACE_DESC dd;
+    depth->GetLevelDesc(0, &dd);
+    D3DVIEWPORT9 v;
+    d->GetViewport(&v);
+    float span = v.MaxZ - v.MinZ;
+    IDirect3DStateBlock9 *sb = nullptr;
+    if (FAILED(d->CreateStateBlock(D3DSBT_ALL, &sb))) return;
+    d->SetVertexShader(nullptr);
+    d->SetPixelShader(g_stain_ps);
+    d->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
+    d->SetTexture(0, depth);
+    d->SetTexture(1, g_stain_tex);
+    for (DWORD s = 0; s < 2; s++) {
+        D3DTEXTUREFILTERTYPE filt = s ? D3DTEXF_LINEAR : D3DTEXF_POINT;
+        d->SetSamplerState(s, D3DSAMP_MINFILTER, filt);
+        d->SetSamplerState(s, D3DSAMP_MAGFILTER, filt);
+        d->SetSamplerState(s, D3DSAMP_MIPFILTER, s ? D3DTEXF_LINEAR : D3DTEXF_NONE);
+        d->SetSamplerState(s, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+        d->SetSamplerState(s, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+    }
+    d->SetRenderState(D3DRS_ZENABLE, FALSE);
+    d->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+    d->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+    d->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+    d->SetRenderState(D3DRS_FOGENABLE, FALSE);
+    d->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+    d->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    d->SetRenderState(D3DRS_COLORWRITEENABLE, 7);
+    d->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+    d->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+    d->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_DESTCOLOR); // the surface times the stain
+    d->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_ZERO);
+    float c[8][4] = {};
+    c[4][0] = v.MinZ;
+    c[4][1] = span > 1e-6f ? 1.0f / span : 1.0f;
+    c[5][0] = v.Width * 0.5f / dd.Width;
+    c[5][1] = -(v.Height * 0.5f) / dd.Height;
+    c[5][2] = (v.X + v.Width * 0.5f) / dd.Width;
+    c[5][3] = (v.Y + v.Height * 0.5f) / dd.Height;
+    host3d::begin_scene();
+    for (const Stain &s : g_stains) {
+        M4d w2d;
+        memcpy(w2d.m, s.w2d, sizeof w2d.m);
+        // the box's screen rectangle (the whole viewport if a corner is behind the camera)
+        float x0 = 1, y0 = 1, x1 = -1, y1 = -1;
+        bool behind = false;
+        M4d d2w;
+        if (!invert(w2d, d2w)) continue;
+        for (int i = 0; i < 8 && !behind; i++) {
+            double b[4] = {i & 1 ? 1.0 : -1.0, i & 2 ? 1.0 : -1.0, i & 4 ? 1.0 : -1.0, 1}, w[4] = {}, h[4] = {};
+            for (int j = 0; j < 4; j++)
+                for (int k = 0; k < 4; k++) w[j] += b[k] * d2w.m[k][j];
+            for (int j = 0; j < 4; j++)
+                for (int k = 0; k < 4; k++) h[j] += w[k] * vp.m[k][j];
+            if (h[3] < 0.05) {
+                behind = true;
+                break;
+            }
+            float nx = (float)(h[0] / h[3]), ny = (float)(h[1] / h[3]);
+            x0 = std::min(x0, nx); x1 = std::max(x1, nx); y0 = std::min(y0, ny); y1 = std::max(y1, ny);
+        }
+        if (behind) x0 = y0 = -1, x1 = y1 = 1;
+        x0 = std::max(x0, -1.0f); y0 = std::max(y0, -1.0f); x1 = std::min(x1, 1.0f); y1 = std::min(y1, 1.0f);
+        if (x0 >= x1 || y0 >= y1) continue;
+        M4d m = mul(ivp, w2d);
+        for (int i = 0; i < 4; i++)
+            for (int j = 0; j < 4; j++) c[j][i] = (float)m.m[i][j]; // float4x4 registers hold columns
+        memcpy(c[6], s.tile, 16);
+        c[7][3] = s.strength; // the colour is the texture's (x 2.5: the splats are drawn dark)
+        d->SetPixelShaderConstantF(0, &c[0][0], 8);
+        auto px = [&](float n) { return v.X + (n * 0.5f + 0.5f) * v.Width - 0.5f; };
+        auto py = [&](float n) { return v.Y + (0.5f - n * 0.5f) * v.Height - 0.5f; };
+        struct V {
+            float x, y, z, rhw, u, v;
+        } q[4] = {{px(x0), py(y1), 0, 1, x0, y1}, {px(x1), py(y1), 0, 1, x1, y1}, {px(x0), py(y0), 0, 1, x0, y0},
+                  {px(x1), py(y0), 0, 1, x1, y0}};
+        d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q, sizeof(V));
+    }
+    sb->Apply();
+    sb->Release();
+}
+
 bool begin_draw(DrawCtx &ctx, bool remix_ok = true)
 {
     IDirect3DDevice9 *d = host3d::dev();
     if (!d) return false;
     g_draw_serial++;
+    g_fx_tint_draw = nullptr;
     apply_render_states(d);
     bool ps = g_st.pixel_shader != 0;
     apply_texture_stages(d, !ps); // may copy a render target (outside the scene) first
@@ -1967,6 +2624,13 @@ bool begin_draw(DrawCtx &ctx, bool remix_ok = true)
             ctx.vs = vs;
             ctx.remix2d = true;
         } else if (IDirect3DVertexShader9 *hv = vs_host_shader(vs)) {
+            const uint32_t *sp = (const uint32_t *)_AddressOfReturnAddress();
+            g_fx_tint_draw = fx_tint_for_draw(sp);
+            if (render_state()[XRS_ALPHABLENDENABLE] && !g_cfg.remix_mode && from_particle_code(sp)) {
+                stain_scan_particles(sp);
+                draw_stains(d); // once a frame, before the first particle
+            }
+            soft_particle_draw(d, vs, hps, sp, &hv);
             set_vs(d, hv);
             upload_vs_constants(d);
             ctx.path = Path::Prog;
@@ -2012,6 +2676,34 @@ const uint8_t *prog_vertices(const DrawCtx &ctx, uint32_t count, uint32_t *strid
     }
     if (!ctx.remix) {
         set_decl(host3d::dev(), decl_for(ctx.vs));
+        if (const FxTint *t = g_fx_tint_draw) { // fx_tint.txt: the particle's colour (v3) replaced, opacity scaled
+            g_fx_tint_draw = nullptr;
+            int e = -1;
+            for (uint32_t i = 0; i < ctx.vs->num_elements; i++)
+                if (ctx.vs->elements[i].reg == 3) e = (int)i;
+            if (e >= 0) {
+                uint8_t *v = (uint8_t *)g_conv.data() + 16 * e;
+                for (uint32_t i = 0; i < count; i++, v += *stride) {
+                    float *c = (float *)v;
+                    for (int k = 0; k < 3; k++) c[k] = t->rgb[k];
+                    c[3] = std::min(1.0f, c[3] * t->alpha);
+                }
+                g_fx_tinted++;
+            }
+        }
+        if (g_probe_last && g_probe_last->verts.empty() && count) { // the probe: what the first vertices carry
+            const float *v = (const float *)g_conv.data();
+            uint32_t n = *stride / 4, shown = count < 2 ? count : 2;
+            char buf[48];
+            for (uint32_t i = 0; i < shown; i++) {
+                g_probe_last->verts += i ? " / " : "";
+                for (uint32_t j = 0; j < n && j < 40; j++) {
+                    snprintf(buf, sizeof buf, "%s%s%.3g", j && j % 4 == 0 ? " |" : "", j ? " " : "", v[i * n + j]);
+                    g_probe_last->verts += buf;
+                }
+            }
+            g_probe_last = nullptr;
+        }
         return (const uint8_t *)g_conv.data();
     }
     set_decl(host3d::dev(), remix_decl(ctx.vs, ctx.remix_colour));

@@ -74,6 +74,7 @@ IDirect3DPixelShader9 *g_zview_ps, *g_zfill_ps;
 enum class Owner : uint8_t { None, Color, Depth };
 std::unordered_map<uint64_t, Owner> g_owner;
 IDirect3DTexture9 *g_cur_rt; // host texture currently bound as render target
+IDirect3DTexture9 *g_cur_z_tex; // INTZ texture of the bound depth buffer, or null (soft particles read it)
 std::unordered_map<uint64_t, IDirect3DTexture9 *> g_snapshots; // copies for draws that sample their own target
 
 template <typename T> T &dev_field(uint32_t off) { return *(T *)(g_dev + off); }
@@ -334,6 +335,47 @@ const char kZViewPS[] = "sampler2D z : register(s0);\n"
                         "  float hi = floor(v / 65536.0), rest = v - hi * 65536.0, mid = floor(rest / 256.0), lo = rest - mid * 256.0;\n"
                         "  return float4(mid, lo, 0, hi) / 255.0;\n"
                         "}\n";
+
+// Soft particles (draw.cpp): the bound depth buffer as an R32F texture, copied at the first particle draw of a
+// frame (by then the opaque scene is drawn). Particles draw with depth tests on, so they cannot sample the depth
+// buffer itself.
+const char kZCopyPS[] = "sampler2D z : register(s0);\n"
+                        "float4 main(float2 uv : TEXCOORD0) : COLOR0 { return tex2D(z, uv).rrrr; }\n";
+IDirect3DPixelShader9 *g_zcopy_ps;
+IDirect3DTexture9 *g_scene_depth, *g_scene_depth_src;
+uint32_t g_scene_depth_frame = ~0u, g_scene_depth_w, g_scene_depth_h;
+
+IDirect3DTexture9 *scene_depth_copy_impl()
+{
+    if (!g_cur_z_tex) return nullptr;
+    uint32_t f = g_frame_count.load();
+    if (f == g_scene_depth_frame && g_scene_depth_src == g_cur_z_tex) return g_scene_depth;
+    D3DSURFACE_DESC dd;
+    if (FAILED(g_cur_z_tex->GetLevelDesc(0, &dd))) return nullptr;
+    if (g_scene_depth && (g_scene_depth_w != dd.Width || g_scene_depth_h != dd.Height)) {
+        g_scene_depth->Release();
+        g_scene_depth = nullptr;
+    }
+    if (!g_scene_depth) {
+        if (FAILED(host3d::dev()->CreateTexture(dd.Width, dd.Height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_R32F, D3DPOOL_DEFAULT,
+                                                &g_scene_depth, nullptr))) {
+            KNOTE_ONCE("soft particles: no R32F render target (%ux%u)", dd.Width, dd.Height);
+            g_scene_depth = nullptr;
+            return nullptr;
+        }
+        g_scene_depth_w = dd.Width;
+        g_scene_depth_h = dd.Height;
+    }
+    if (!g_zcopy_ps) g_zcopy_ps = compile_ps(kZCopyPS, "zcopy");
+    if (!g_zcopy_ps) return nullptr;
+    IDirect3DSurface9 *target = nullptr;
+    g_scene_depth->GetSurfaceLevel(0, &target);
+    fullscreen_pass(g_zcopy_ps, g_cur_z_tex, target, nullptr, dd.Width, dd.Height, false);
+    target->Release();
+    g_scene_depth_frame = f;
+    g_scene_depth_src = g_cur_z_tex;
+    return g_scene_depth;
+}
 
 IDirect3DTexture9 *depth_view(uint64_t key, const HostZ &z, uint32_t w, uint32_t h) // w, h: Xbox pixels
 {
@@ -597,6 +639,9 @@ void bind_render_target(Surface *rt, Surface *z)
         }
         g_owner[zkey] = Owner::Depth;
         zs = hz.surf;
+        g_cur_z_tex = hz.tex;
+    } else {
+        g_cur_z_tex = nullptr;
     }
     g_owner[mem_key(rt->Data, rw, rh)] = Owner::Color;
     h.epoch++;
@@ -738,6 +783,9 @@ void __stdcall vblank_thread(void *)
 }
 
 } // namespace
+
+IDirect3DTexture9 *scene_depth_copy() { return scene_depth_copy_impl(); }
+
 
 // RTX Remix 2D draws (draw.cpp remix_begin_2d): whether a host texture holds rendered pixels (a render target, its
 // smoothed or snapshot copy, or a depth buffer read as colour). A screen-space draw that samples one is a
@@ -1177,6 +1225,9 @@ void release_host_targets()
     IDirect3DDevice9 *d = host3d::dev();
     d->SetRenderTarget(0, g_host_backbuffer);
     d->SetDepthStencilSurface(g_host_depth);
+    if (g_scene_depth) g_scene_depth->Release();
+    g_scene_depth = g_scene_depth_src = g_cur_z_tex = nullptr;
+    g_scene_depth_frame = ~0u;
     for (auto &kv : g_rts) {
         if (kv.second.tex) kv.second.tex->Release();
         if (kv.second.smooth) kv.second.smooth->Release();

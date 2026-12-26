@@ -117,6 +117,7 @@ void vs_delete(VertexShader *vs)
 {
     if (!vs) return;
     if (vs->host_vs) vs->host_vs->Release();
+    if (vs->host_vs_soft) vs->host_vs_soft->Release();
     if (vs->program) xk::ExFreePool(vs->program);
     vs->magic = 0;
     xk::ExFreePool(vs);
@@ -129,11 +130,26 @@ uint32_t vs_input_mask(const VertexShader *vs)
     return m;
 }
 
+IDirect3DVertexShader9 *vs_compile(VertexShader *vs, bool soft, IDirect3DVertexShader9 **out, bool *failed);
+
 IDirect3DVertexShader9 *vs_host_shader(VertexShader *vs)
 {
     if (!vs || !vs->program) return nullptr;
     if (vs->host_vs || vs->translate_failed) return vs->host_vs;
-    std::string hlsl = vsh_to_hlsl(vs->program, vs->program_insts, vs_input_mask(vs));
+    return vs_compile(vs, false, &vs->host_vs, &vs->translate_failed);
+}
+
+// The soft-particle variant: the clip position also goes to TEXCOORD3 (draw.cpp soft_particle_draw).
+IDirect3DVertexShader9 *vs_host_shader_soft(VertexShader *vs)
+{
+    if (!vs || !vs->program) return nullptr;
+    if (vs->host_vs_soft || vs->soft_failed) return vs->host_vs_soft;
+    return vs_compile(vs, true, &vs->host_vs_soft, &vs->soft_failed);
+}
+
+IDirect3DVertexShader9 *vs_compile(VertexShader *vs, bool soft, IDirect3DVertexShader9 **out, bool *failed)
+{
+    std::string hlsl = vsh_to_hlsl(vs->program, vs->program_insts, vs_input_mask(vs), soft);
     perf::Scope perf_scope(perf::kCompile);
     perf::add_compile();
     ID3DBlob *code = nullptr, *errors = nullptr;
@@ -145,12 +161,12 @@ IDirect3DVertexShader9 *vs_host_shader(VertexShader *vs)
         if (SUCCEEDED(hr)) break;
     }
     if (FAILED(hr)) {
-        vs->translate_failed = true;
+        *failed = true;
         logf("[vsh] compile failed for shader %p: %s", vs, errors ? (const char *)errors->GetBufferPointer() : "?");
         static std::atomic<int> dumped{0};
         if (dumped++ < 3) logf("[vsh] HLSL:\n%s", hlsl.c_str());
-    } else if (FAILED(host3d::dev()->CreateVertexShader((const DWORD *)code->GetBufferPointer(), &vs->host_vs))) {
-        vs->translate_failed = true;
+    } else if (FAILED(host3d::dev()->CreateVertexShader((const DWORD *)code->GetBufferPointer(), out))) {
+        *failed = true;
         logf("[vsh] CreateVertexShader failed for shader %p", vs);
     } else {
         static std::atomic<int> n{0};
@@ -158,7 +174,7 @@ IDirect3DVertexShader9 *vs_host_shader(VertexShader *vs)
     }
     if (code) code->Release();
     if (errors) errors->Release();
-    return vs->host_vs;
+    return *out;
 }
 
 } // namespace xd3d

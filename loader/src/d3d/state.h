@@ -26,6 +26,8 @@ struct VertexShader {
     uint32_t program_type;        // 0x2078 normal, 0x6378 read/write, 0x7778 state
     IDirect3DVertexShader9 *host_vs; // translated program, or null (not translated yet)
     bool translate_failed;
+    IDirect3DVertexShader9 *host_vs_soft; // the same with the clip position in TEXCOORD3 (soft particles), or null
+    bool soft_failed;
     uint8_t remix_kind;              // remix mode (draw.cpp): 0 not classified yet, 1 stays on its shader, 2 world x view x projection, 3 screen space (HUD), 4 skinned (world x view x projection after the bones)
     int8_t remix_row;                // remix mode: Xbox constant of the matrix's first row (c-86, c16...)
     uint8_t remix_flags;             // remix mode: 1 colour from v3, 2 oT0 = v9 + c-70 (scrolling), 4 oD0 a constant, 0x80 logged as sky
@@ -77,6 +79,7 @@ D3DTEXTUREADDRESS conv_address(uint32_t v);
 DWORD conv_colorwrite(uint32_t v);
 
 // ---- textures (texture.cpp) ----
+IDirect3DTexture9 *scene_depth_copy(); // device.cpp: the bound depth buffer copied to R32F once a frame, or null
 IDirect3DBaseTexture9 *host_texture(Resource *r, Palette *pal); // upload/cached host copy
 void texture_mark_dirty(const Resource *r);
 void texture_forget(const Resource *r);

@@ -1396,10 +1396,22 @@ std::vector<Replacement> text_replacements()
 // font has parentheses, the game's text never uses square brackets). An action with no key keeps its icon.
 // Exceptions: the hint "... to continue" (key 0xD06FD1C1) is closed with Enter in the port, not the reload key; and
 // "press ²" (U+00B2, the A button) in the menus' prompts is Enter. The cheat-code sequences ("PRESS ▲ :") and the
-// lone icon strings stay pad buttons. black.ini key_prompts = 0 (--pad-prompts) keeps every icon.
+// lone icon strings stay pad buttons. black.ini key_prompts = 0 (--pad-prompts) keeps every icon. The pick-up and swap
+// prompts take their icon as an argument (%s), filled in below.
 std::string key_prompts(uint32_t key, const std::string &s)
 {
     if (!g_cfg.key_prompts) return s;
+    // "hold %s to pick up" / "hold %s to swap": the game puts the use button's icon in %s at run time; the key of
+    // action 13 (use, pick up) goes into the text instead (the game's argument is then unused).
+    if (key == 0xB46BD216 || key == 0xC3646E4B) {
+        std::string name = bindings::prompt_name(13);
+        size_t p = s.find("%s");
+        if (!name.empty() && p != std::string::npos) {
+            std::string t = s;
+            t.replace(p, 2, "(" + name + ")");
+            return t;
+        }
+    }
     std::string t;
     for (size_t i = 0; i < s.size(); i++) {
         unsigned char c = (unsigned char)s[i];

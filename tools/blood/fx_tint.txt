@@ -1,0 +1,4 @@
+# Particle tints (BLACK port): <texture hash> <r> <g> <b> [opacity scale]  (colours 0-1; hashes from the F8 log)
+# Re-read while the game runs (within a second or two of saving).
+# clothbits: the debris from bullet hits on enemies (fxChipA e491aef2613681d2 is wood chips)
+8eb857a9d146436c 0.22 0.01 0.01 2.0   # clothbits -> blood (mist: 2.0, drops: 4.0)

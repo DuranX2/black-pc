@@ -202,7 +202,7 @@ const char *hlsl_out(uint8_t a)
 
 } // namespace
 
-std::string vsh_to_hlsl(const uint32_t *program, uint32_t count, uint32_t input_mask)
+std::string vsh_to_hlsl(const uint32_t *program, uint32_t count, uint32_t input_mask, bool pos_to_t3)
 {
     std::string s;
     s += "float4 c[192] : register(c0);\n"
@@ -337,6 +337,7 @@ std::string vsh_to_hlsl(const uint32_t *program, uint32_t count, uint32_t input_
          "  o.t0 = oT0 * float4(texScale[0].xy, 1, 1); o.t1 = oT1 * float4(texScale[1].xy, 1, 1);\n"
          "  o.t2 = oT2 * float4(texScale[2].xy, 1, 1); o.t3 = oT3 * float4(texScale[3].xy, 1, 1);\n"
          "  o.pts = oPts.x;\n";
+    if (pos_to_t3) s += "  o.t3 = o.pos;\n";
     // The NV2A fog unit turns the oFog coordinate into a factor with the table mode; D3D9 ignores oFog
     // under table fog, so compute the factor here (the device runs vertex fog on this path).
     if (writes_fog)

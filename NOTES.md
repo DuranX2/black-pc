@@ -627,3 +627,39 @@ MyMenu / the page timeline), key prompts, the effect probe.
   pixels (better), localtonemap.highlights 6, the sun 30% weaker (no visible change), the game's full-screen effects
   off (no change). Not tried: an instrumented exposure readout, a tonemapper other than local, darker albedo by
   texture replacement.
+
+## Blood (2026-12-25 / 26; branch pc-mods)
+
+- **Which particles**: F8 captures shooting a wall, then an enemy (texture names from LevelDat: texture memory =
+  LevelDat offset + 0x1E96800 in level 0): only `clothbits` comes from enemy hits (fxChipA is wood chips). Every
+  particle is texture x the vertex colour the game gives it at spawn (combiner r0 = t0 x v0, colour and alpha), and
+  hit debris gets black or near black, so recolouring textures changed nothing.
+- **fx_tint.txt** (next to black.exe, re-read when it changes; d3d/draw.cpp): `<texture hash> r g b [opacity scale]`,
+  the particle's vertex colour replaced. Texture hash = FNV-1a 64 of the top mip's DXT blocks (the same bytes as the
+  game's files: LevelDat texture records, blocks from the name + 0x3C), printed by the F8 probe. clothbits is
+  8eb857a9d146436c. The probe now also logs each draw's combiner, first vertices and particle template.
+- **fx_textures\<hash>.png** (next to black.exe; re-read when the folder changes): drawn in place of the game's
+  texture with that hash, any size (box-filtered mips). Binary files sent through the device bridge's commit tool
+  were corrupted: send them as base64 and decode on the device.
+- **The particle code** FUN_0015B380 (template, particle buffer, context): particles hold position (+0), spawn time
+  (+0xC), direction (+0x10), size and alpha scales (+0x28, +0x2C), 0x30 each; the time is context + 0x140. Position
+  = p0 + direction x s + (0, template+0x78 x t^2, 0), s = +0x7C a + +0x88 a^2 + +0x80 t - +0x8C (a = min(t, +0x84));
+  +0x70 lifetime, sizes +0xA4 -> +0xA8 (at +0x74 of the life) -> +0xAC, colour keys +0x00 / +0x10 / +0x20. The
+  template (0xE0 bytes) is the same LevelDat record in every level (level 0 at 0x56E30), +0x60 the texture
+  reference. clothbits: gravity -1, size 0.1 -> 0.02 -> 0 in 1 s, so it floated and vanished. tools/blood/
+  make_blood.py writes a --game-override folder with it changed (mist or drops).
+- **Soft particles** (black.ini soft_particles, metres, 0.5): particle draws with the particle combiner get a
+  vertex shader variant with the clip position in TEXCOORD3 and a pixel shader that fades alpha by the linear
+  distance to the scene depth (an R32F copy of the bound INTZ depth, made at the first particle draw of a frame;
+  device.cpp scene_depth_copy). BLACK's projection: _33 1.00002, _43 -0.08 (near 8 cm, far ~4 km).
+- **Stains** (black.ini blood_stains; fx_textures\stains.png, 4 x 8 tiles): a new clothbits particle (age < 35 ms;
+  hits within 0.3 m / 0.3 s merged) places a box 0.35 m behind the hit point along the camera ray, 2 m long and
+  0.6-1.1 m across, at a random turn and tile. Each frame, at the first particle draw, every box (up to 96) is drawn
+  as a deferred decal over its screen rectangle: world position from the depth copy and inverse(VIEW x PROJECTION),
+  clipped to the box, the surface multiplied by the splat (DESTCOLOR x src). Walls hidden by the enemy at the hit
+  are stained when they show; the enemy's back can catch some too.
+- The game's own marks: GlobData texture `bulletholes` (128 x 256 DXT5, 4 x 8 tiles of 32 px, one row per surface
+  type, the last row empty), loaded by FUN_00164850 into 0x2D80E0; drawn by 0x16C550 (setup FUN_0015AC90, groups
+  FUN_0016C510 -> FUN_0016A790) from the object at [0x2D67F4] + 0xD590. Not used by the stains.
+- **Pick-up prompts**: "hold %s to pick up" (0xB46BD216) and "hold %s to swap" (0xC3646E4B) get the button icon as
+  an argument at run time, so key_prompts missed them; the use key (action 13) is now written in.

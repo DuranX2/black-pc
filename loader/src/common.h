@@ -92,6 +92,8 @@ struct Config {
     float remix_world_colour = 1.0f; // remix mode: share of the world's vertex colours (painted shading) in the albedo (0 = none)
     float remix_particle_alpha = 0.5f; // remix mode: particle opacity scale (1 = the game's)
     bool remix_postfx = false; // remix mode: draw the game's full-screen effects (they read its unlit frame)
+    float soft_particles = 0.5f; // particles fade out within this distance (metres) of the surface behind them; 0 = off
+    bool blood_stains = true; // blood sprayed onto surfaces behind enemy hits (draw.cpp, fx_textures\\stains.png)
     bool remix_particles = true; // remix mode: depth-tested screen-space sprites (particles) rebuilt in 3D
     bool remix_hud = true;     // remix mode: screen-space programs as orthographic fixed-function draws (Remix's UI)
     bool remix_mode = false;   // RTX Remix: world draws as fixed-function transforms (d3d/draw.cpp; --remix, remix_mode)
