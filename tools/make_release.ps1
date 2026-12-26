@@ -5,7 +5,7 @@
 # blackrt.pdb and blackrt.map go into a separate -symbols zip, kept to read crash reports of that build.
 # With Inno Setup 6 installed (ISCC.exe), also dist\black-pc-<version>-setup.exe from installer\black.iss.
 # Build first: cmake --build loader\build\win32 --config RelWithDebInfo (-Build local: the folder build_port.bat uses)
-param([string]$Config = 'RelWithDebInfo', [string]$Build = 'win32')
+param([string]$Config = 'RelWithDebInfo', [string]$Build = 'win32', [string]$Iscc = '')
 $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $PSScriptRoot
@@ -30,14 +30,30 @@ Copy-Item "$bin\blackrt.pdb", "$bin\blackrt.map" $sym
 Compress-Archive -Path "$stage\*" -DestinationPath "$dist\$name.zip" -Force
 Compress-Archive -Path "$sym\*" -DestinationPath "$dist\$name-symbols.zip" -Force
 $outputs = @("$dist\$name.zip", "$dist\$name-symbols.zip")
-$iscc = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
-          "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+# ISCC.exe: -Iscc <path>, else on PATH, else Inno Setup's install folder (registry, then the usual folders)
+$iscc = $Iscc
+if (-not $iscc) { $c = Get-Command ISCC.exe -ErrorAction SilentlyContinue; if ($c) { $iscc = $c.Source } }
+if (-not $iscc) {
+    foreach ($k in 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
+                   'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+                   'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*') {
+        $e = Get-ItemProperty $k -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -like 'Inno Setup*' -and $_.InstallLocation } |
+             Select-Object -First 1
+        if ($e -and (Test-Path (Join-Path $e.InstallLocation 'ISCC.exe'))) { $iscc = Join-Path $e.InstallLocation 'ISCC.exe'; break }
+    }
+}
+if (-not $iscc) {
+    $iscc = @("${env:ProgramFiles(x86)}", "$env:ProgramFiles", "$env:LOCALAPPDATA\Programs") |
+        ForEach-Object { Get-ChildItem -Path $_ -Filter 'Inno Setup*' -Directory -ErrorAction SilentlyContinue } |
+        ForEach-Object { Join-Path $_.FullName 'ISCC.exe' } | Where-Object { Test-Path $_ } | Select-Object -First 1
+}
 if ($iscc) {
+    "Inno Setup: $iscc"
     & $iscc /Q "/DAppVersion=$version" "/DSourceDir=$port" "/O$dist" "$root\installer\black.iss"
     if ($LASTEXITCODE -ne 0) { throw "the installer build failed (ISCC exit $LASTEXITCODE)" }
     $outputs += "$dist\black-pc-$version-setup.exe"
 } else {
-    'Inno Setup 6 not found: no installer (zips only)'
+    'Inno Setup not found (give -Iscc <path to ISCC.exe>): no installer, zips only'
 }
 Remove-Item -Recurse -Force $stage, $sym
 
