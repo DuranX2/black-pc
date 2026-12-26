@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 164 314" width="164" height="314">
+  <defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1e1e1e"/><stop offset="1" stop-color="#050505"/></linearGradient></defs>
+  <rect width="164" height="314" fill="url(#g)"/>
+  <image href="icon-256.png" x="22" y="40" width="120" height="120"/>
+  <text x="82" y="200" text-anchor="middle" font-family="DejaVu Sans" font-weight="bold" font-size="26" fill="#e6e6e6" letter-spacing="4">BLACK</text>
+  <text x="82" y="224" text-anchor="middle" font-family="DejaVu Sans" font-size="12" fill="#9a9a9a" letter-spacing="3">PC PORT</text>
+  <rect x="46" y="238" width="72" height="2" fill="#7a1a12"/>
+</svg>

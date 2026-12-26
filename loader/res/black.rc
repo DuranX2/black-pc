@@ -1,0 +1,3 @@
+// The port's own icon (loader/res/art: an original design, not the game's artwork; game_icon.cpp gives the
+// game window the game's own icon from the player's default.xbe at run time).
+1 ICON "black.ico"

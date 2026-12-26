@@ -29,6 +29,7 @@
 #include "d3d/compiler.h"
 #include "input/inspect.h"
 #include "kernel/xboxkrnl.h"
+#include "game_icon.h"
 #include "setup.h"
 #include "xbe.h"
 #include "xthread.h"
@@ -552,6 +553,8 @@ int run(void *reserve, unsigned reserve_size)
                       "build-specific hooks.");
         return 1;
     }
+
+    if (!g_cfg.background) gameicon::prepare(g_xbe, g_cfg.port_dir); // the window icon from the player's default.xbe
 
     if (!xd3d::compiler_load()) { // Windows 8.1 and newer include it; Windows 8.0 does not (d3d/compiler.cpp)
         startup_error("The Direct3D shader compiler (d3dcompiler_47.dll) is missing. Windows 8.1 and newer include it; on "

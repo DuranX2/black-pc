@@ -1,4 +1,5 @@
 #include "d3d/host.h"
+#include "game_icon.h"
 
 #include "settings.h"
 #include "perf.h"
@@ -384,6 +385,7 @@ DWORD WINAPI ui_thread(void *)
     wc.lpfnWndProc = wndproc;
     wc.hInstance = GetModuleHandleW(L"blackrt.dll");
     wc.hCursor = LoadCursorW(nullptr, (LPCWSTR)IDC_ARROW);
+    wc.hIcon = LoadIconW(wc.hInstance, MAKEINTRESOURCEW(1)); // the port's (res/black.rc), until the game's is set below
     wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
     wc.lpszClassName = L"BlackLoaderWindow";
     RegisterClassW(&wc);
@@ -392,6 +394,8 @@ DWORD WINAPI ui_thread(void *)
     AdjustWindowRect(&r, style, FALSE);
     g_hwnd = CreateWindowExW(0, wc.lpszClassName, L"BLACK", style, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left,
                              r.bottom - r.top, nullptr, nullptr, wc.hInstance, nullptr);
+    if (HICON big = gameicon::icon(true)) SendMessageW(g_hwnd, WM_SETICON, ICON_BIG, (LPARAM)big); // the game's own (game_icon.cpp)
+    if (HICON little = gameicon::icon(false)) SendMessageW(g_hwnd, WM_SETICON, ICON_SMALL, (LPARAM)little); // not "small": a Windows macro
     RAWINPUTDEVICE mouse = {0x01, 0x02, 0, g_hwnd}; // generic desktop / mouse, while the window has focus
     if (!RegisterRawInputDevices(&mouse, 1, sizeof mouse)) logf("host: raw mouse input not available (%lu)", GetLastError());
     ShowWindow(g_hwnd, g_cfg.background ? SW_SHOWMINNOACTIVE : SW_SHOWNORMAL);

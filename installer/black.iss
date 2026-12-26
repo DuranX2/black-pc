@@ -25,6 +25,9 @@ SolidCompression=yes
 WizardStyle=modern
 LicenseFile={#SourceDir}\LICENSE.txt
 UninstallDisplayIcon={app}\port\black.exe
+SetupIconFile=..\loader\res\black.ico
+WizardImageFile=wizard.bmp,wizard-2x.bmp
+WizardSmallImageFile=wizard-small.bmp,wizard-small-2x.bmp
 
 [Files]
 Source: "{#SourceDir}\black.exe"; DestDir: "{app}\port"; Flags: ignoreversion
@@ -48,6 +51,7 @@ Filename: "{app}\port\black.exe"; Description: "Start BLACK (choose your disc im
 ; the port's own files; the extracted game ({app}\game) and the saves (port\savedata) are kept unless the player
 ; deletes them (asked below)
 Type: files; Name: "{app}\port\black.log"
+Type: files; Name: "{app}\port\black.ico"
 Type: filesandordirs; Name: "{app}\port\cache"
 
 [Code]

@@ -681,3 +681,9 @@ MyMenu / the page timeline), key prompts, the effect probe.
   whole (paths with spaces; the other keys stop at a space).
 - Release: tools/make_release.ps1 [-Build local] makes the zips and, with Inno Setup 6, the installer
   (installer/black.iss: per-user install, {app}\port, the setup extracts to {app}\game). Notes: docs/releases/.
+- **Icons (0.5.1)**: loader/res/black.ico (an original design, sources in loader/res/art) is resource 1 of black.exe
+  and blackrt.dll (res/black.rc): Explorer, the setup window, the game window's class. src/game_icon.cpp reads the
+  XBE's $$XTIMAGE (XPR0: header size at +8, data offset +16, format word +24; BLACK's is 128 x 128 DXT1) at every
+  start for the game window's icons (WM_SETICON after the window exists), and once writes port\black.ico and points
+  the .lnk files that start this black.exe (Start menu "BLACK PC port", desktop) at it. A local named `small` breaks
+  the build: rpcndr.h defines it as char.

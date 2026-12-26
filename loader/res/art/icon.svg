@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1c1c1c"/><stop offset="1" stop-color="#060606"/></linearGradient>
+    <linearGradient id="metal" x1="0" y1="0" x2="0.35" y2="1"><stop offset="0" stop-color="#f4f4f4"/><stop offset=".55" stop-color="#bdbdbd"/><stop offset="1" stop-color="#8e8e8e"/></linearGradient>
+    <radialGradient id="hole" cx=".45" cy=".4" r=".6"><stop offset="0" stop-color="#000"/><stop offset=".75" stop-color="#151515"/><stop offset="1" stop-color="#3a3a3a"/></radialGradient>
+    <mask id="b">
+      <rect width="256" height="256" fill="#000"/>
+      <g fill="#fff">
+        <rect x="52" y="38" width="64" height="180"/>
+        <rect x="52" y="38" width="98" height="86"/><circle cx="150" cy="81" r="43"/>
+        <rect x="52" y="124" width="104" height="94"/><circle cx="156" cy="171" r="47"/>
+      </g>
+      <g fill="#000">
+        <rect x="98" y="70" width="52" height="24"/><circle cx="150" cy="82" r="12"/>
+        <rect x="98" y="150" width="58" height="42"/><circle cx="156" cy="171" r="21"/>
+      </g>
+      <!-- the bullet hole goes through the letter -->
+      <path fill="#000" d="M189.2 82.0 L187.9 86.1 L186.3 90.3 L182.2 92.1 L178.0 92.6 L173.5 92.8 L168.6 91.4 L166.0 87.0 L165.2 82.0 L167.7 77.7 L169.4 73.4 L173.7 71.6 L178.0 71.0 L182.1 72.1 L185.8 74.2 L190.4 76.9 Z"/>
+    </mask>
+  </defs>
+  <rect x="6" y="6" width="244" height="244" rx="46" fill="url(#bg)"/>
+  <rect x="6" y="6" width="244" height="244" rx="46" fill="none" stroke="#333" stroke-width="3"/>
+  <!-- letter: a dark edge, then the metal -->
+  <rect width="256" height="256" fill="#2b2b2b" mask="url(#b)" transform="translate(3 4)"/>
+  <rect width="256" height="256" fill="url(#metal)" mask="url(#b)"/>
+  <!-- cracks from the hole, cut dark into the metal, and a scorched rim -->
+  <g stroke="#262626" stroke-linecap="round" fill="none" mask="url(#b)">
+    <path d="M178 82 L199 46" stroke-width="4"/><path d="M190 62 L203 66" stroke-width="2.5"/>
+    <path d="M178 82 L203 116" stroke-width="3.5"/><path d="M194 104 L187 118" stroke-width="2.5"/>
+    <path d="M178 82 L150 60" stroke-width="3.5"/><path d="M162 69 L160 56" stroke-width="2"/>
+    <path d="M178 82 L156 104" stroke-width="3"/>
+  </g>
+  <circle cx="178" cy="82" r="14.5" fill="none" stroke="#5a2414" stroke-width="2.5" opacity=".8"/>
+  <circle cx="178" cy="82" r="11" fill="url(#hole)"/>
+</svg>
